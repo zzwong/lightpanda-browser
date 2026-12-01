@@ -175,6 +175,8 @@ const Context = struct {
     frame: *Frame,
     tree: RenderTree,
     stack: std.ArrayList(Open) = .empty,
+    // Parsed once: a page can hold tens of thousands of links.
+    base: ?URL.Base,
 
     // Content still to render, followed by what closes the element.
     const Open = struct {
@@ -194,8 +196,19 @@ const Context = struct {
         blockquote: *QuoteWriter,
     };
 
+    fn init(writer: *std.Io.Writer, state: RenderTree.State, frame: *Frame) Context {
+        return .{
+            .state = .{},
+            .writer = writer,
+            .frame = frame,
+            .tree = .{ .frame = frame, .state = state },
+            .base = .init(frame.base(), frame.charset),
+        };
+    }
+
     fn deinit(self: *Context) void {
         self.stack.deinit(self.frame.local_arena);
+        if (self.base) |base| base.deinit();
     }
 
     fn ensureNewline(self: *Context) !void {
@@ -207,7 +220,10 @@ const Context = struct {
 
     fn resolveHref(self: *Context, raw: []const u8) []const u8 {
         const frame = self.frame;
-        return URL.resolve(frame.local_arena, frame.base(), raw, .{ .encoding = frame.charset }) catch raw;
+        const base = self.base orelse {
+            return URL.resolve(frame.local_arena, frame.base(), raw, .{ .encoding = frame.charset }) catch raw;
+        };
+        return base.resolve(frame.local_arena, raw) catch raw;
     }
 
     fn writeLinkTarget(self: *Context, href: []const u8) !void {
@@ -270,8 +286,15 @@ const Context = struct {
             if (shouldAddSpacing(tag)) {
                 try self.writer.writeByte('\n');
             }
-        } else if (tag == .li or tag == .tr) {
+        } else if (tag == .tr) {
             try self.ensureNewline();
+        } else if (tag == .li or tag == .dt or tag == .dd) {
+            // A table row has to stay on one line.
+            if (!self.state.in_table) {
+                try self.ensureNewline();
+            } else if (!self.state.last_char_was_newline) {
+                try self.writer.writeByte(' ');
+            }
         }
 
         // Markdown syntax is literal inside a code span or fence, so inline
@@ -331,7 +354,9 @@ const Context = struct {
                 try self.writer.writeByte('|');
             },
             .td, .th => {
-                self.state.last_char_was_newline = false;
+                // The padding stands in for a line start, so the cell's
+                // first item doesn't add a second space.
+                self.state.last_char_was_newline = true;
                 try self.writer.writeByte(' ');
             },
             .blockquote => {
@@ -409,9 +434,7 @@ const Context = struct {
                 }
                 try self.writer.writeAll("](");
                 if (el.getAttributeInterned("src")) |src| {
-                    const frame = self.frame;
-                    const absolute_src = URL.resolve(frame.call_arena, frame.base(), src, .{ .encoding = frame.charset }) catch src;
-                    try self.writer.writeAll(absolute_src);
+                    try self.writer.writeAll(self.resolveHref(src));
                 }
                 try self.writer.writeAll(")");
                 self.state.last_char_was_newline = false;
@@ -551,6 +574,9 @@ const Context = struct {
                 try self.writer.writeAll(" |");
                 self.state.table_col_count += 1;
                 self.state.last_char_was_newline = false;
+            },
+            .dt, .dd => {
+                if (!self.state.in_table) try self.ensureNewline();
             },
             else => {},
         }
@@ -705,12 +731,7 @@ pub fn dump(state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: 
     }
     if (opts.max_bytes) |limit| {
         var lw = LimitedWriter.init(writer, limit);
-        var ctx: Context = .{
-            .state = .{},
-            .writer = &lw.writer,
-            .frame = frame,
-            .tree = .{ .frame = frame, .state = state },
-        };
+        var ctx: Context = .init(&lw.writer, state, frame);
         defer ctx.deinit();
         ctx.render(node) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -726,12 +747,7 @@ pub fn dump(state: RenderTree.State, opts: Opts, writer: *std.Io.Writer, frame: 
         return;
     }
 
-    var ctx: Context = .{
-        .state = .{},
-        .writer = writer,
-        .frame = frame,
-        .tree = .{ .frame = frame, .state = state },
-    };
+    var ctx: Context = .init(writer, state, frame);
     defer ctx.deinit();
     try ctx.render(node);
     if (!ctx.state.last_char_was_newline) {
@@ -762,12 +778,29 @@ test "browser.markdown: basic" {
     try testMarkdownHTML("Hello world", "Hello world\n");
 }
 
+test "browser.markdown: XHTML CDATA" {
+    var page = try testing.pageTest("frames/support/xhtml_page.xhtml", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    try dump(.{ .root = frame.document.asNode() }, .{}, &aw.writer, frame);
+    try testing.expect(std.mem.find(u8, aw.written(), "Visible CDATA") != null);
+}
+
 test "browser.markdown: whitespace" {
     try testMarkdownHTML("<span>A</span> <span>B</span>", "A B\n");
 }
 
 test "browser.markdown: escaping" {
     try testMarkdownHTML("<p># Not a header</p>", "\n\\# Not a header\n");
+}
+
+test "browser.markdown: definition list" {
+    try testMarkdownHTML("<dl><dt>Term</dt><dd>Definition</dd><dt>Other</dt><dd>Meaning</dd></dl>", "Term\nDefinition\nOther\nMeaning\n");
+    try testMarkdownHTML("<dl>\n  <dt>Term</dt>\n  <dd>Definition</dd>\n</dl>", "Term\nDefinition\n");
+    try testMarkdownHTML("<dd>D</dd><span>b</span>", "D\nb\n");
+    try testMarkdownHTML("<table><tr><td><dl><dt>T</dt><dd>D</dd></dl></td><td>x</td></tr></table>", "\n| T D | x |\n|---|---|\n");
+    try testMarkdownHTML("<table><tr><td>a<ul><li>T</li><li>D</li></ul></td><td>x</td></tr></table>", "\n| a - T - D | x |\n|---|---|\n");
 }
 
 test "browser.markdown: strikethrough" {

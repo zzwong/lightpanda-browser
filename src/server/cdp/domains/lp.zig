@@ -148,7 +148,7 @@ fn getSemanticTree(cmd: anytype) !void {
     else
         root.document.asNode();
 
-    const st = SemanticTree.init(cmd.arena, dom_node, &target.node_registry, root, .{
+    const st = SemanticTree.init(cmd.arena, dom_node, .{ .persisted = &target.node_registry }, root, .{
         .prune = params.prune orelse true,
         .interactive_only = params.interactiveOnly orelse false,
         .max_depth = params.maxDepth orelse std.math.maxInt(u32) - 1,
@@ -178,11 +178,16 @@ fn dump(cmd: anytype) !void {
         selector: ?[]const u8 = null,
         backendNodeId: ?NodeRegistry.Id = null,
         maxBytes: ?u32 = null,
+        withFrames: bool = false,
     };
     const params = (try cmd.params(Params)) orelse return error.InvalidParams;
+    if (params.withFrames and params.format != .html) {
+        return error.InvalidParams;
+    }
 
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    defer frame.resetLocalArena();
 
     const root = blk: {
         if (params.backendNodeId) |id| {
@@ -199,20 +204,24 @@ fn dump(cmd: anytype) !void {
 
     switch (params.format) {
         .html, .markdown => {
-            var aw: std.Io.Writer.Allocating = .init(cmd.arena);
-            defer aw.deinit();
-            if (params.format == .markdown) {
-                try markdown.dump(state, .{ .max_bytes = params.maxBytes }, &aw.writer, frame);
-            } else {
-                try lp.dump.render(state, .{ .max_bytes = params.maxBytes }, &aw.writer, frame);
-            }
-            return cmd.sendResult(.{ .format = params.format, .content = aw.written() }, .{});
+            var failure: ?anyerror = null;
+            const content = TextDump{
+                .state = state,
+                .frame = frame,
+                .failure = &failure,
+                .max_bytes = params.maxBytes,
+                .with_frames = params.withFrames,
+                .markdown = params.format == .markdown,
+            };
+            cmd.sendResult(.{ .format = params.format, .content = content }, .{}) catch |err| {
+                return failure orelse err;
+            };
         },
         .png => {
             if (params.maxBytes != null) {
                 return error.InvalidParams;
             }
-            const opts: lp.screenshot.Opts = .fromViewport(cmd.cdp.browser.getViewport(), true);
+            const opts: lp.screenshot.Opts = .fromViewport(cmd.cdp.browser.getViewport(), true, .layout);
             const prepared = try lp.screenshot.preparePng(cmd.arena, state, opts, frame);
             return cmd.sendResult(.{ .format = params.format, .content = prepared }, .{});
         },
@@ -226,6 +235,37 @@ fn dump(cmd: anytype) !void {
     }
 }
 
+// Renders straight into the reply
+const TextDump = struct {
+    markdown: bool,
+    max_bytes: ?u32,
+    with_frames: bool,
+    frame: *lp.Frame,
+    failure: *?anyerror,
+    state: lp.RenderTree.State,
+
+    pub fn jsonStringify(self: *const TextDump, jws: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jws.beginWriteRaw();
+        try jws.writer.writeByte('"');
+        var buf: [4096]u8 = undefined;
+        var escaped = lp.JsonEscapingWriter.init(jws.writer, &buf);
+        self.render(&escaped.writer) catch |err| {
+            self.failure.* = err;
+            return error.WriteFailed;
+        };
+        try escaped.writer.flush();
+        try jws.writer.writeByte('"');
+        jws.endWriteRaw();
+    }
+
+    fn render(self: *const TextDump, writer: *std.Io.Writer) !void {
+        if (self.markdown) {
+            return markdown.dump(self.state, .{ .max_bytes = self.max_bytes }, writer, self.frame);
+        }
+        return lp.dump.render(self.state, .{ .max_bytes = self.max_bytes, .with_frames = self.with_frames }, writer, self.frame);
+    }
+};
+
 // Deprecated: LP.dump with format "markdown". Kept for existing callers.
 fn getMarkdown(cmd: anytype) !void {
     const Params = struct {
@@ -235,6 +275,7 @@ fn getMarkdown(cmd: anytype) !void {
 
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
+    defer frame.resetLocalArena();
 
     const dom_node = if (params.nodeId) |nodeId|
         (target.node_registry.lookup_by_id.get(nodeId) orelse return error.InvalidNodeId).dom
@@ -283,7 +324,7 @@ fn getNodeDetails(cmd: anytype) !void {
     const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const node = (target.node_registry.lookup_by_id.get(params.backendNodeId) orelse return error.InvalidNodeId).dom;
-    const st = SemanticTree.init(cmd.arena, node, &target.node_registry, root, .{}) catch return error.InvalidNodeId;
+    const st = SemanticTree.init(cmd.arena, node, .{ .persisted = &target.node_registry }, root, .{}) catch return error.InvalidNodeId;
     const details = st.nodeDetails() catch return error.InternalError;
 
     return cmd.sendResult(.{
@@ -348,6 +389,8 @@ fn getPageStatus(cmd: anytype) !void {
 }
 
 fn detectForms(cmd: anytype) !void {
+    const Params = struct { includeValidation: bool = false };
+    const params = (try cmd.params(Params)) orelse Params{};
     const target = try cmd.target();
     const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
@@ -355,6 +398,7 @@ fn detectForms(cmd: anytype) !void {
         cmd.arena,
         frame.document.asNode(),
         frame,
+        params.includeValidation,
     );
 
     try lp.forms.registerNodes(forms_data, &target.node_registry);
@@ -668,6 +712,30 @@ test "cdp.lp: dump formats, strip and scoping" {
     try testing.expect((try dumpReply(&ctx, 9)).get("error") != null);
 }
 
+test "cdp.lp: dump withFrames" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-S", .url = "dump_frames.html", .target_id = "FID-000000000S".* });
+
+    // Without withFrames, an iframe dumps its own (ignored) children.
+    try ctx.processMessage(.{ .id = 1, .method = "LP.dump", .params = .{ .format = "html" } });
+    var content = try dumpContent(&ctx, 1, "html");
+    try testing.expect(std.mem.find(u8, content, ">ignored</iframe>") != null);
+    try testing.expect(std.mem.find(u8, content, "<p>inner</p>") == null);
+
+    // With it, each iframe holds its content document, nested ones too.
+    try ctx.processMessage(.{ .id = 2, .method = "LP.dump", .params = .{ .format = "html", .withFrames = true } });
+    content = try dumpContent(&ctx, 2, "html");
+    try testing.expect(std.mem.find(u8, content, "ignored") == null);
+    try testing.expect(std.mem.find(u8, content, "<p>inner</p>") != null);
+    try testing.expect(std.mem.find(u8, content, "<b>deep</b>") != null);
+
+    // html only.
+    try ctx.processMessage(.{ .id = 3, .method = "LP.dump", .params = .{ .format = "markdown", .withFrames = true } });
+    try testing.expect((try dumpReply(&ctx, 3)).get("error") != null);
+}
+
 // A backendNodeId can name a node in a child frame while the handler only
 // knows the root. Labels, datalists and styles must come from the node's own
 // document: the parent reuses every id and hides `.probe`.
@@ -793,6 +861,28 @@ test "cdp.lp: getContentSignal" {
     const result = (try ctx.getSentMessage(0)).?.object.get("result").?.object;
     try testing.expectEqual(false, result.get("available").?.bool);
     try testing.expect(result.get("contentSignals") != null);
+}
+
+test "cdp.lp: detectForms reports validationMessage only when asked" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{ .url = "mcp_form_validation.html" });
+
+    try ctx.processMessage(.{ .id = 1, .method = "LP.detectForms" });
+    const plain = (try dumpReply(&ctx, 1)).get("result").?.object.get("forms").?.array.items;
+    try testing.expectEqual(1, plain.len);
+    for (plain[0].object.get("fields").?.array.items) |field| {
+        try testing.expect(field.object.get("validationMessage") == null);
+    }
+
+    try ctx.processMessage(.{ .id = 2, .method = "LP.detectForms", .params = .{ .includeValidation = true } });
+    const forms = (try dumpReply(&ctx, 2)).get("result").?.object.get("forms").?.array.items;
+    const fields = forms[0].object.get("fields").?.array.items;
+    try testing.expectEqual(6, fields.len);
+    try testing.expectEqual("Outside delivery area", fields[0].object.get("validationMessage").?.string);
+    try testing.expect(fields[3].object.get("validationMessage") == null);
+    try testing.expectEqual("Please fill out this field.", fields[5].object.get("validationMessage").?.string);
 }
 
 test "cdp.lp: getPageStatus" {

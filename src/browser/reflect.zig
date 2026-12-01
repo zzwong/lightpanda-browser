@@ -16,6 +16,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+//! Reused metaprogramming routines.
+
+const js = @import("js/js.zig");
+
 // The prototype ("parent") type of T, as declared by its `pub const Proto`.
 // This decl is the single source of truth for prototype-chain discovery.
 pub fn Proto(comptime T: type) ?type {
@@ -24,9 +28,10 @@ pub fn Proto(comptime T: type) ?type {
     }
 
     if (@hasField(T, "_proto")) {
-        // If the field also has a _proto: *Parent field, it must be the same type
+        // If the field also has a _proto field, it must be the same type: a
+        // *Parent, or a Parent when T embeds it
         const F = @FieldType(T, "_proto");
-        if (F != *T.Proto and F != void) {
+        if (F != *T.Proto and F != T.Proto and F != void) {
             @compileError(@typeName(T) ++ ": _proto field and Proto decl disagree");
         }
     }
@@ -42,4 +47,15 @@ pub fn Struct(comptime T: type) type {
         .void => T,
         else => unreachable,
     };
+}
+
+/// Returns whether function type `F` returns a `js.Promise`, possibly wrapped
+/// in an error union.
+pub fn returnsPromise(comptime F: type) bool {
+    const R = @typeInfo(F).@"fn".return_type orelse return false;
+    const payload = switch (@typeInfo(R)) {
+        .error_union => |eu| eu.payload,
+        else => R,
+    };
+    return payload == js.Promise;
 }

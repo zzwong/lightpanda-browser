@@ -162,7 +162,7 @@ const StateOpts = struct {
 /// on (form fields, dialogs, the title of an iframe holding a CAPTCHA) and,
 /// without node ids, is about as long.
 fn buildState(arena: std.mem.Allocator, page: *Frame, node: *DOMNode, registry: *NodeRegistry, opts: StateOpts) !Content {
-    const tree = lp.SemanticTree.init(arena, node, registry, page, .{ .ids = opts.ids, .link_urls = opts.link_urls }) catch return error.InternalError;
+    const tree = lp.SemanticTree.init(arena, node, .{ .persisted = registry }, page, .{ .ids = opts.ids, .link_urls = opts.link_urls }) catch return error.InternalError;
     var aw: std.Io.Writer.Allocating = .init(arena);
     tree.textStringify(&aw.writer) catch return error.InternalError;
 
@@ -215,7 +215,7 @@ pub fn askPage(
     const options: zenai.decisions.AskOptions = .{};
     var response = session.runPumped(zenai.decisions.Pool.ask, .{ pool, arena, state, ask.questions, options, &detail }) catch |err| switch (err) {
         error.MissingApiKey => return .{ .failed = .{
-            .text = arena.print("{s}: no decision model key is set; set " ++ zenai.decisions.env_hint, .{@tagName(ask.tool)}) catch return ToolError.OutOfMemory,
+            .text = arena.print("{s}: no decision model key is set; set " ++ lp.App.decision_env_hint, .{@tagName(ask.tool)}) catch return ToolError.OutOfMemory,
             .is_error = true,
             .failure = .missing_api_key,
         } },

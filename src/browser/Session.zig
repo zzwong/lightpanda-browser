@@ -734,9 +734,9 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
     // First pass: process async navigations (non-about:blank)
     for (navigations.items) |frame| {
         const qn = frame._queued_navigation orelse {
-            // Was previously an assert; downgraded so prod can recover, but
-            // kept at warn so the invariant violation isn't silently lost.
-            log.warn(.frame, "skipped null queued nav", .{});
+            // Dropped since it was queued: a navigation processed before it
+            // tore the frame down with its parent, or cancelled it.
+            log.debug(.frame, "skipped null queued nav", .{});
             continue;
         };
 
@@ -761,9 +761,8 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
     // siblings whose _queued_navigation stays set).
     for (about_blank_queue.items) |frame| {
         const qn = frame._queued_navigation orelse {
-            // Was previously an assert; downgraded so prod can recover, but
-            // kept at warn so the invariant violation isn't silently lost.
-            log.warn(.frame, "skipped null queued nav", .{});
+            // Dropped since the first pass, as above.
+            log.debug(.frame, "skipped null queued nav", .{});
             continue;
         };
         self.processFrameNavigation(frame, qn) catch |err| {
@@ -781,6 +780,9 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
         if (frame._queued_navigation) |qn| {
             if (qn.is_about_something) {
                 log.debug(.frame, "recursive about blank", .{});
+                // Never processed: it must not hold settled. The frame keeps it
+                // until deinit.
+                qn.settle_hold.release();
                 _ = page.queued_navigation.swapRemove(i);
                 continue;
             }
@@ -791,7 +793,7 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
 
 fn processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation) !void {
     frame._queued_navigation = null;
-    defer qn.arena.release();
+    defer qn.release();
 
     // A popup whose window was close()'d is parked in page.closed_frames and
     // torn down at Page.deinit. It must never be navigated. This navigation
@@ -801,6 +803,9 @@ fn processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation) 
     if (frame.window._closed) {
         return;
     }
+
+    const task_scope = frame.js.attribution.enter(qn.task);
+    defer task_scope.exit();
 
     self._processFrameNavigation(frame, qn) catch |err| {
         log.debug(.frame, "frame navigation", .{ .url = qn.url, .err = err });
@@ -835,6 +840,9 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
 
     const frame_id = frame._frame_id;
     const reuse_window = frame.window;
+    // The browsing context's name survives a navigation (it lives in the Page
+    // arena), but Frame.init resets the window.
+    const saved_name = reuse_window._name;
     const page = frame.page;
     frame.deinit();
     frame.* = undefined;
@@ -860,6 +868,7 @@ fn _processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation)
     }
 
     frame.iframe = iframe;
+    frame.window._name = saved_name;
     // If we transition from was_delaying to !starts_delaying, we could potentially
     // call `parent._pending_loads -= 1;` but it's hard to reason through the
     // edge cases. So instead we carry it over, at worse delaying the parent's load
@@ -928,7 +937,7 @@ fn processRootQueuedNavigation(self: *Session, page: *Page) !void {
     // The qn arena is consumed here regardless of success — frame.navigate
     // dupes the URL into the page's own arena, so we can release the qn
     // arena as soon as navigate returns.
-    defer qn.arena.release();
+    defer qn.release();
 
     if (is_synthetic) {
         return self.replaceRootImmediate(current_frame._frame_id, qn.url, qn.opts);

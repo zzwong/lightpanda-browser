@@ -171,8 +171,12 @@ _message_ports: std.DoublyLinkedList = .{},
 _resize: observers.Resize = .{},
 _mutation: observers.Mutation = .{},
 _intersection: observers.Intersection = .{},
+_rendering: observers.Rendering = .{},
 
 _css_animations: css_animations.State = .{},
+
+// resolved url => preloaded stylesheet
+_preloaded_stylesheets: std.StringHashMapUnmanaged(*preload.Stylesheet) = .empty,
 
 // Slots that need slotchange events to be fired, in signal order. Delivered
 // by deliverMutations because there is specific timing with for these events
@@ -416,11 +420,11 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     }
 
     const window_template = Window{
-        ._frame = self,
+        ._frame = undefined,
         ._proto = undefined,
         ._document = self.document,
         ._location = undefined,
-        ._history = .{ ._frame = self },
+        ._history = .{ ._frame = undefined },
         ._performance = try .init(factory, page_arena),
         ._screen = screen,
         ._visual_viewport = visual_viewport,
@@ -435,7 +439,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     } else {
         self.window = try factory.eventTarget(window_template);
     }
-    self.window._cross_origin_wrapper = .{ .window = self.window };
+    self.window._cross_origin_wrapper = .init(self.window);
 
     self._http_owner = GlobalScope.initHttpOwner(.{ .frame = self });
 
@@ -455,6 +459,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     errdefer browser.env.destroyContext(self.js);
     self.main_js = self.js;
     self.window._performance.attach(self.js);
+    self.window._frame = self.handle();
+    self.window._history._frame = self.window._frame;
 
     const location = try Location.init("about:blank", self);
     // We're holding a reference in Zig-side.
@@ -524,9 +530,9 @@ pub fn deinit(self: *Frame) void {
         container.detach();
     }
 
-    if (self._queued_navigation) |qn| {
-        qn.arena.release();
-    }
+    // The parent's load isn't completed for it, as cancelling would: when we
+    // still have a navigation queued here, the parent is being torn down too.
+    _ = self.dropQueuedNavigation();
 
     while (self._message_ports.first) |node| {
         const port: *MessagePort = @alignCast(@fieldParentPtr("_node", node));
@@ -545,15 +551,7 @@ pub fn deinit(self: *Frame) void {
 
         observers.deinit(self, page);
 
-        var document = self.window._document;
-        document._selection.releaseRef(page);
-
-        if (document._fonts) |f| {
-            f.releaseRef(page);
-        }
-
-        // Release our reference to location.
-        self.window._location.releaseRef(page);
+        self.window.deinit(page);
         page.event_listeners.removeTarget(self.window.asEventTarget());
     }
 
@@ -578,10 +576,28 @@ pub fn deinit(self: *Frame) void {
     self._script_manager.base.shutdown = true;
 
     self._script_manager.deinit();
+
+    {
+        var it = self._preloaded_stylesheets.valueIterator();
+        while (it.next()) |sheet| {
+            sheet.*.deinit();
+        }
+    }
+
     self._style_manager.deinit();
 
     self._call_arena.release();
     self._local_arena.release();
+}
+
+pub fn handle(self: *const Frame) JS.FrameHandle {
+    return .{ .anchor = self.main_js.anchor };
+}
+
+// The frame of the window that opened `window`, while it has one.
+fn openerFrame(window: *const Window) ?*Frame {
+    const opener = window._opener orelse return null;
+    return opener._frame.get();
 }
 
 // Frees what local_arena holds. For Zig code that runs outside a JS call
@@ -591,6 +607,8 @@ pub fn resetLocalArena(self: *Frame) void {
 }
 
 pub fn viewportChanged(self: *Frame) void {
+    self._style_manager.viewportChanged();
+    observers.intersectionViewportMoved(self);
     var i: usize = 0;
     while (i < self._media_query_lists.items.len) : (i += 1) {
         self._media_query_lists.items[i].viewportChanged();
@@ -799,11 +817,11 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
                 // creator's policy container, including the referrer policy
                 self.referrer_policy = parent.referrer_policy;
             }
-        } else if (self.window._opener) |opener| {
-            self.origin = opener._frame.origin;
+        } else if (openerFrame(self.window)) |opener| {
+            self.origin = opener.origin;
             if (is_about_blank) {
-                self.inherited_base_url = opener._frame.base();
-                self.referrer_policy = opener._frame.referrer_policy;
+                self.inherited_base_url = opener.base();
+                self.referrer_policy = opener.referrer_policy;
             }
         } else {
             self.origin = null;
@@ -1061,7 +1079,17 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     const target = switch (nt) {
         .form, .anchor => |p| p,
         .script => |p| p orelse originator,
-        .iframe => |iframe| iframe._window.?._frame, // only an frame with existing content (i.e. a window) can be navigated
+        // Only a `Frame` with existing content can be navigated.
+        .iframe => |iframe| blk: {
+            if (iframe._window) |window| {
+                if (window._frame.get()) |frame| {
+                    break :blk frame;
+                }
+            }
+            // don't defer this, the caller is responsible for freeing it on error
+            arena.release();
+            return;
+        },
     };
 
     // The competing navigation, if any, is queued on the target, which isn't
@@ -1139,7 +1167,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
             arena.release();
 
             if (result == .fired) {
-                try session.navigationFor(target).commitSameDocument(result.fired, target);
+                try session.navigationFor(target).commitSameDocument(result.fired.signal, target);
             }
             return;
         }
@@ -1181,14 +1209,45 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
         arena.release();
 
         if (result == .fired) {
-            try session.navigationFor(target).commitSameDocument(result.fired, target);
+            try session.navigationFor(target).commitSameDocument(result.fired.signal, target);
         }
         return;
     }
 
-    if (try fireNavigateEvent(originator, target, resolved_url, false, opts) == .canceled) {
+    const nav_result = try fireNavigateEvent(originator, target, resolved_url, false, opts);
+    if (nav_result == .canceled) {
         // don't defer this, the caller is responsible for freeing it on error
         arena.release();
+        return;
+    }
+
+    // intercept() turns even a cross-document navigation into one that stays
+    // in this document, driven by the handlers, like a same-document one.
+    if (nav_result == .fired and nav_result.fired.intercepted) {
+        target.url = try target.page_arena.dupeSentinel(u8, resolved_url, 0);
+
+        const location = try Location.init(target.url, target);
+        location.acquireRef();
+        target.window._location.releaseRef(target.page);
+        target.window._location = location;
+
+        session.notification.dispatch(.frame_navigated_within_document, &.{
+            .url = target.url,
+            .frame_id = target._frame_id,
+            .navigation_type = .other,
+        });
+
+        if (target.parent == null) {
+            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
+        }
+
+        // `:target` matches off the fragment, which might have just changed.
+        change.documentStateChanged(.target, target);
+
+        // don't defer this, the caller is responsible for freeing it on error
+        arena.release();
+
+        try session.navigationFor(target).commitSameDocument(nav_result.fired.signal, target);
         return;
     }
 
@@ -1237,14 +1296,20 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
         .url = resolved_url,
         .is_about_something = is_about_something,
         .navigation_type = std.meta.activeTag(nt),
+        .task = originator.js.attribution.current(),
     };
 
     if (target._queued_navigation) |existing| {
-        existing.arena.release();
+        existing.release();
     }
 
     target._queued_navigation = qn;
     try session.scheduleNavigation(target);
+    // Processed at the start of the next tick, after this tick's settled
+    // check. A top-level navigation's request is a root of its own.
+    if (target.parent != null) {
+        qn.settle_hold = target.page.settle.hold(qn.task);
+    }
     target.abortedDocumentIsComplete();
 }
 
@@ -1315,6 +1380,23 @@ pub fn makeRequest(self: *Frame, req: HttpClient.Request) !void {
 // Two-phase variant; see HttpClient.newRequest for the ownership contract.
 pub fn newRequest(self: *Frame, req: HttpClient.Request) !*HttpClient.Transfer {
     return self._session.browser.http_client.newRequest(req, &self._http_owner);
+}
+
+// The request for a <link rel=stylesheet>, not yet submitted.
+pub fn stylesheetRequest(self: *Frame, url: [:0]const u8) !*HttpClient.Transfer {
+    const transfer = try self._session.browser.http_client.newRequest(.{
+        .url = url,
+        .method = .GET,
+        .origin = self.origin,
+        .request_mode = .no_cors,
+        .credentials_mode = .same_origin,
+        .resource_type = .stylesheet,
+        .shutdown_callback = HttpClient.noopShutdown,
+    }, &self._http_owner);
+    errdefer transfer.deinit();
+    try transfer.setHeader("Accept", "text/css,*/*;q=0.1", .{});
+    try self.headersForRequest(transfer, .{});
+    return transfer;
 }
 
 // Synchronously abort every transfer and WebSocket owned by this frame
@@ -1468,13 +1550,9 @@ fn loadEventsAborted(self: *const Frame) bool {
 }
 
 pub fn cancelQueuedNavigation(self: *Frame) void {
-    const qn = self._queued_navigation orelse return;
-    const queued = self.page.queued_navigation;
-    if (std.mem.findScalar(*Frame, queued.items, self)) |idx| {
-        _ = queued.swapRemove(idx);
+    if (self.dropQueuedNavigation() == false) {
+        return;
     }
-    qn.arena.release();
-    self._queued_navigation = null;
 
     // Our own load is aborted and the replacement that would have completed it
     // is now gone, so _documentIsComplete will never reach the parent. Release
@@ -1482,6 +1560,20 @@ pub fn cancelQueuedNavigation(self: *Frame) void {
     if (self.document._load_aborted) {
         self.releaseParentLoadDelay();
     }
+}
+
+// Releases the queued navigation, if there's one, and takes us out of the
+// page's queue. The batch that the session is going through can still list us:
+// it skips a frame that has no navigation.
+fn dropQueuedNavigation(self: *Frame) bool {
+    const qn = self._queued_navigation orelse return false;
+    self._queued_navigation = null;
+    const queued = self.page.queued_navigation;
+    if (std.mem.findScalar(*Frame, queued.items, self)) |idx| {
+        _ = queued.swapRemove(idx);
+    }
+    qn.release();
+    return true;
 }
 
 // Stop delaying the parent's load event without dispatching the iframe
@@ -1878,10 +1970,10 @@ fn frameDoneCallback(transfer: *HttpClient.Transfer) !void {
     if (body.len > 0) {
         try self.processBody(transfer, body);
     }
-    return self.frameDone();
+    return self.frameDone(body);
 }
 
-fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !void {
+fn processBody(self: *Frame, transfer: *HttpClient.Transfer, body: []const u8) !void {
     if (self._parse_state == .pre) {
         // done here rather than in the header callback because sniffing the
         // content type needs the body
@@ -1889,16 +1981,16 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
             if (transfer.contentType()) |ct| {
                 // A Content-Type we can't parse must not fail the navigation;
                 // browsers render the page anyway, so fall back to sniffing.
-                break :blk Mime.parseLenient(ct) catch Mime.sniff(data);
+                break :blk Mime.parseLenient(ct) catch Mime.sniff(body);
             }
-            break :blk Mime.sniff(data);
+            break :blk Mime.sniff(body);
         } orelse .unknown;
 
         // If the HTTP Content-Type header didn't specify a charset and this is HTML,
         // prescan the first 1024 bytes for a <meta charset> declaration.
         var html_prescan_found_charset = false;
         if (mime.content_type == .text_html and mime.is_default_charset) {
-            if (Mime.prescanCharset(data)) |charset| {
+            if (Mime.prescanCharset(body)) |charset| {
                 html_prescan_found_charset = true;
                 if (charset.len <= 40) {
                     @memcpy(mime.charset[0..charset.len], charset);
@@ -1911,7 +2003,7 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
         if (comptime lp.IS_DEBUG) {
             log.debug(.frame, "navigate body", .{
                 .content_type = mime.content_type,
-                .len = data.len,
+                .len = body.len,
                 .type = self._type,
                 .url = self.url,
             });
@@ -1935,30 +2027,31 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
 
         switch (mime.content_type) {
             .text_html => {
-                // Normalize and store the charset using encoding_rs canonical names
-                const charset_str = mime.charsetString();
-                const info = h5e.encoding_for_label(charset_str.ptr, charset_str.len);
-                if (info.isValid()) {
-                    const name = info.name();
-                    self.charset = if (html_prescan_found_charset and info.isUtf16()) "UTF-8" else name;
+                if (Mime.bomCharset(body)) |name| {
+                    // BOM overrides the Content-Type charset and <meta>
+                    self.charset = name;
+                } else {
+                    // Normalize and store the charset using encoding_rs canonical names
+                    const charset_str = mime.charsetString();
+                    const info = h5e.encoding_for_label(charset_str.ptr, charset_str.len);
+                    if (info.isValid()) {
+                        const name = info.name();
+                        self.charset = if (html_prescan_found_charset and info.isUtf16()) "UTF-8" else name;
+                    }
+                    if (mime.is_default_charset and html_prescan_found_charset == false) {
+                        self.charset = self.undeclaredCharset(body);
+                    }
                 }
-                self._parse_state = .{ .html = .{
-                    .buffer = .empty,
-                    .arena = try self.getArena(.large, "Frame.navigate"),
-                } };
+                self._parse_state = .{ .html = .{ .xml = false } };
             },
             .text_xml, .other_xml => {
                 // XML ignores <meta charset>. Priority is BOM, header and XML declaration
                 // declaration (a BOM overrides both when decoding).
-                const label = if (mime.is_default_charset) Mime.xmlDeclarationEncoding(data) else mime.charsetString();
+                const label = if (mime.is_default_charset) Mime.xmlDeclarationEncoding(body) else mime.charsetString();
                 if (h5e.EncodingInfo.forLabel(label)) |info| {
                     self.charset = info.name();
                 }
-                self._parse_state = .{ .html = .{
-                    .buffer = .empty,
-                    .arena = try self.getArena(.large, "Frame.navigate"),
-                    .xml = true,
-                } };
+                self._parse_state = .{ .html = .{ .xml = true } };
             },
             .application_json, .text_javascript, .text_css, .text_plain, .text_markdown => {
                 var arr: std.ArrayList(u8) = .empty;
@@ -1975,11 +2068,11 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
     }
 
     switch (self._parse_state) {
-        .html => |*html| try html.buffer.appendSlice(html.arena.allocator(), data),
+        .html => {},
         .text => |*buf| {
             // The payload is text, not markup: `&` has to be escaped too, or
             // the parser turns a literal "&#9733;" in the body into a star.
-            var v = data;
+            var v = body;
             while (v.len > 0) {
                 const index = std.mem.findAnyPos(u8, v, 0, &.{ '<', '>', '&' }) orelse {
                     return buf.appendSlice(self.page_arena, v);
@@ -1994,8 +2087,8 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
                 v = v[index + 1 ..];
             }
         },
-        .raw, .image => |*buf| try buf.appendSlice(self.page_arena, data),
-        .download => |*download| download.feed(data) catch {
+        .raw, .image => |*buf| try buf.appendSlice(self.page_arena, body),
+        .download => |*download| download.feed(body) catch {
             // Like Chrome, a failed download doesn't fail the navigation:
             // report it canceled, then let `done` commit the same empty
             // document a finished download gets (see `.raw`). The partial
@@ -2010,7 +2103,27 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, data: []const u8) !
     }
 }
 
-fn frameDone(self: *Frame) !void {
+// Charset for an HTML body with no BOM, no Content-Type charset and no <meta>
+fn undeclaredCharset(self: *const Frame, body: []const u8) []const u8 {
+    if (self.parent) |parent| {
+        // Child inherits its parent value.
+        const utf16 = std.mem.startsWith(u8, parent.charset, "UTF-16");
+        if (utf16 == false and sameOrigin(self, parent)) {
+            // But we need to be a bit careful with UTF16, as that might have
+            // come from the parent's BOM, which would be their specific bytes.
+            return parent.charset;
+        }
+    }
+    // Otherwise the spec leaves the fallback to the browser (Chrome runs a
+    // detector that never picks UTF-8). We keep it as UTF8 unless it clearly
+    // isn't (too many invalid multibyte sequences). In that case, we
+    // fallback to windows-1252. Why? It shares the ascii range, and it +
+    // ISO-8859-1 are the most common legacy encodings (windows-1252 is a
+    // superset of ISO-8859-1). Want something fancier? encoding_rs crate.
+    return if (Mime.isLegacyEncoded(body)) "windows-1252" else "UTF-8";
+}
+
+fn frameDone(self: *Frame, body: []const u8) !void {
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "navigate done", .{ .type = self._type, .url = self.url });
     }
@@ -2037,20 +2150,13 @@ fn frameDone(self: *Frame) !void {
     var parser = Parser.init(parse_arena.allocator(), self.document.asNode(), self, .{ .allow_declarative_shadow = true });
 
     switch (self._parse_state) {
-        .html => |*html| {
+        .html => |html| {
             {
-                defer {
-                    html.arena.release();
-                    self._parse_state = .complete;
-                }
-
-                const raw_html = html.buffer.items;
-
-                preload.prescan(self, raw_html);
-
+                defer self._parse_state = .complete;
+                preload.prescan(self, body);
                 if (html.xml) {
                     const encoding = h5e.EncodingInfo.forLabel(self.charset) orelse h5e.EncodingInfo.utf8();
-                    const xml = try h5e.validUtf8(html.arena.allocator(), encoding, raw_html);
+                    const xml = try h5e.validUtf8(parse_arena.allocator(), encoding, body);
                     if (Parser.isWellFormedXML(xml)) {
                         parser.parseXML(xml);
                     } else {
@@ -2059,9 +2165,9 @@ fn frameDone(self: *Frame) !void {
                         parser.parse(xml);
                     }
                 } else if (std.mem.eql(u8, self.charset, "UTF-8")) {
-                    parser.parse(raw_html);
+                    parser.parse(body);
                 } else {
-                    parser.parseWithEncoding(raw_html, self.charset);
+                    parser.parseWithEncoding(body, self.charset);
                 }
             }
             // Deferred and module scripts run after readiness is interactive.
@@ -2172,7 +2278,7 @@ fn frameErrorCallback(ctx: *anyopaque, err: anyerror) void {
 
     // In case of error, we want to complete the frame with a custom HTML
     // containing the error.
-    self.frameDone() catch |e| {
+    self.frameDone("") catch |e| {
         log.err(.browser, "frameErrorCallback", .{ .err = e, .type = self._type, .url = self.url });
         return;
     };
@@ -2332,6 +2438,7 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     new_frame._http_owner.block_all = !loading;
     iframe._window = new_frame.window;
     errdefer iframe._window = null;
+    try new_frame.window.setName(iframe.asElement().getName() orelse "", self);
 
     // on first load, dispatch frame_created event
     self._session.notification.dispatch(.frame_child_frame_created, &.{
@@ -2535,7 +2642,7 @@ fn rootIsConnected(root: *Node) bool {
 }
 
 pub fn addElementId(self: *Frame, parent: *Node, element: *Element, id: []const u8) !void {
-    return self.getIdMap(parent).add(self.page_arena, element, id);
+    return self.getIdMap(parent).add(element, id);
 }
 
 pub fn removeElementId(self: *Frame, element: *Element, id: []const u8) void {
@@ -2728,31 +2835,6 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
         return;
     };
 
-    const http_client = &session.browser.http_client;
-
-    // `syncRequest` below registers a blocking request for this frame; the
-    // client's dispatcher holds back every OTHER transfer's callbacks for
-    // the frame while it's registered (they'd run JS on the parser's stack)
-    // and delivers them on the next tick after the sync fetch returns.
-
-    const transfer = http_client.newRequest(.{
-        .url = resolved,
-        .method = .GET,
-        .origin = self.origin,
-        .request_mode = .no_cors,
-        .credentials_mode = .same_origin,
-        .resource_type = .stylesheet,
-        .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
-    }, &self._http_owner) catch |err| {
-        log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.queueLinkEvent(link, .@"error", generation);
-    };
-    {
-        errdefer transfer.deinit();
-        try transfer.setHeader("Accept", "text/css,*/*;q=0.1", .{});
-        try self.headersForRequest(transfer, .{});
-    }
-
     // Set the script-manager `is_evaluating` flag for the same reason
     // `ScriptManager.addFromElement` does: `syncRequest` pumps the CDP
     // socket inline, so a `Target.closeTarget` / `Page.close` arriving
@@ -2765,10 +2847,28 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     sm.is_evaluating = true;
     defer sm.endEvaluationWindow(was_evaluating);
 
-    var response = transfer.submitSync(.{}) catch |err| {
-        log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.queueLinkEvent(link, .@"error", generation);
+    var response = switch (preload.takeStylesheet(self, resolved)) {
+        .response => |res| res,
+        .none => blk: { // wasn't preloaded
+            // `syncRequest` below registers a blocking request for this frame; the
+            // client's dispatcher holds back every OTHER transfer's callbacks for
+            // the frame while it's registered (they'd run JS on the parser's stack)
+            // and delivers them on the next tick after the sync fetch returns.
+            const transfer = self.stylesheetRequest(resolved) catch |err| {
+                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
+                return self.queueLinkEvent(link, .@"error", generation);
+            };
+            break :blk transfer.submitSync(.{}) catch |err| {
+                log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
+                return self.queueLinkEvent(link, .@"error", generation);
+            };
+        },
+        .err => {
+            // already logged
+            return self.queueLinkEvent(link, .@"error", generation);
+        },
     };
+
     defer response.deinit();
 
     if (response.status < 200 or response.status >= 300) {
@@ -2823,7 +2923,8 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps
 // A document.open() from within this event mutes the element's later loads.
 fn fireIFrameLoad(self: *Frame, iframe: *IFrame) !void {
-    const child_doc = if (iframe._window) |w| w._frame.document else null;
+    const child = if (iframe._window) |w| w._frame.get() else null;
+    const child_doc = if (child) |f| f.document else null;
     if (child_doc) |doc| {
         if (doc._mute_iframe_load) return;
         doc._iframe_load_in_progress = true;
@@ -2990,6 +3091,8 @@ pub fn adoptNodeTree(self: *Frame, node: *Node, old_owner: *Document, new_owner:
 
     // Per spec, adopted steps run on each element after its document is set.
     if (node.is(Element)) |el| {
+        // Another document, maybe another StyleManager: el's records stay behind
+        el._style_slot = 0;
         el._attributes.adopt(node._owner, self);
         Element.Html.Custom.enqueueAdoptedCallbackOnElement(el, old_owner, new_owner, self);
 
@@ -3172,6 +3275,9 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
         // both the list and the rebuild belong to the element's frame, which is
         // the one holding the sheet in its cascade.
         const sheet_owner = el.ownerFrame(self);
+        if (sheet_owner) |owner| {
+            owner._style_manager.releaseSlot(el);
+        }
         if (el.is(Element.Html.Style)) |style| {
             if (style._sheet) |sheet| {
                 removeStyleSheet(sheet_owner, sheet);
@@ -3396,6 +3502,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
         try img.sourceChanged(self);
     } else if (child.is(Element.Html.Source)) |source| {
         try Element.Html.Picture.sourceInserted(parent, source, self);
+        try Element.Html.Media.sourceInserted(parent, self);
     } else if (child.is(Element.Html.Track)) |track| {
         try track.insertedInto(parent, self);
     }
@@ -3441,7 +3548,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
             if (idMapForRoot(root)) |id_map| {
                 if (child.firstChild() == null) {
                     if (el.getId()) |id| {
-                        try id_map.add(self.page_arena, el, id);
+                        try id_map.add(el, id);
                     }
                 } else {
                     // The adoption agency inserts a fresh element holding
@@ -3449,7 +3556,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
                     var tw = TreeWalker.Full.Elements.init(child, .{});
                     while (tw.next()) |sub| {
                         if (sub.getId()) |id| {
-                            try id_map.add(self.page_arena, sub, id);
+                            try id_map.add(sub, id);
                         }
                     }
                 }
@@ -3519,7 +3626,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
                 var tw = TreeWalker.Full.Elements.init(child, .{});
                 while (tw.next()) |el| {
                     if (el.getId()) |id| {
-                        try new_id_map.add(self.page_arena, el, id);
+                        try new_id_map.add(el, id);
                     }
                 }
                 // but beause it was and stays connected, we don't trigger
@@ -3539,7 +3646,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
     var tw = TreeWalker.Full.Elements.init(child, .{});
     while (tw.next()) |el| {
         if (el.getId()) |id| {
-            try new_id_map.add(self.page_arena, el, id);
+            try new_id_map.add(el, id);
         }
 
         if (should_invoke_connected) {
@@ -3826,9 +3933,7 @@ const ParseState = union(enum) {
     complete,
     err: anyerror,
     html: struct {
-        arena: *lp.Arena,
         xml: bool = false,
-        buffer: std.ArrayList(u8),
     },
     text: std.ArrayList(u8),
     image: std.ArrayList(u8),
@@ -3838,7 +3943,6 @@ const ParseState = union(enum) {
 
     fn deinit(self: *ParseState, _: *Frame) void {
         switch (self.*) {
-            .html => |html| html.arena.release(),
             .download => |*download| {
                 download.cancel();
                 self.* = .complete;
@@ -4009,6 +4113,15 @@ pub const QueuedNavigation = struct {
     opts: NavigateOpts,
     is_about_something: bool, // about:blank or about:srcdoc
     navigation_type: NavigationType,
+    // The work that queued it: the navigation runs under it.
+    task: ?JS.Attribution.Tag,
+    settle_hold: JS.Attribution.Hold = .{},
+
+    // Lives in its own arena, so this frees it.
+    pub fn release(self: *QueuedNavigation) void {
+        self.settle_hold.release();
+        self.arena.release();
+    }
 };
 
 const TargetFrame = union(enum) {
@@ -4540,6 +4653,36 @@ test "Frame: document.open cancels the queued navigation without reviving load" 
     try testing.expectEqual(0, frame.page.queued_navigation.items.len);
     try testing.expectEqual("Rewritten", try (try ls.local.exec("document.title", null)).toStringSlice());
     try testing.expectEqual("", try (try ls.local.exec("events.join('|')", null)).toStringSlice());
+}
+
+test "Frame: a root navigation takes its descendants' queued navigations with it" {
+    // replaced right away, and once the response arrives
+    inline for (.{ "about:blank", "/src/browser/tests/hi.html?next" }) |target| {
+        const page = try testing.pageTest("hi.html", .{});
+        defer page.close();
+        {
+            const frame = page.frame().?;
+            var ls: JS.Local.Scope = undefined;
+            frame.js.localScope(&ls);
+            defer ls.deinit();
+            try ls.local.eval(
+                \\const iframe = document.createElement('iframe');
+                \\document.body.appendChild(iframe);
+                \\iframe.src = 'about:blank';
+                \\location.assign('
+            ++ target ++ "');", null);
+            try testing.expect(frame.child_frames.items[0]._queued_navigation != null);
+            try testing.expectEqual(2, frame.page.queued_navigation.items.len);
+        }
+
+        var runner = testing.test_session.runner(.{});
+        try runner.waitForFrame(page.frame_id, 2000, .{ .until = .done });
+
+        const frame = page.frame().?;
+        try testing.expect(std.mem.endsWith(u8, frame.url, target));
+        try testing.expectEqual(0, frame.child_frames.items.len);
+        try testing.expectEqual(0, frame.page.queued_navigation.items.len);
+    }
 }
 
 test "Frame: document.open after inline navigation does not restart the parser" {

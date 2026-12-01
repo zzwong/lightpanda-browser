@@ -56,6 +56,13 @@ pub const GlobalScope = union(enum) {
         };
     }
 
+    fn isTopLevel(self: GlobalScope) bool {
+        return switch (self) {
+            .frame => |f| f.parent == null,
+            .worker => false,
+        };
+    }
+
     pub fn setJs(self: GlobalScope, ctx: *lp.js.Context) void {
         switch (self) {
             inline else => |g| g.js = ctx,
@@ -120,7 +127,7 @@ pub const GlobalScope = union(enum) {
     pub fn referrerPolicy(self: GlobalScope) referrer.Policy {
         return switch (self) {
             .frame => |frame| frame.referrer_policy,
-            .worker => |worker| worker._frame.referrer_policy,
+            .worker => |worker| if (worker._frame.get()) |frame| frame.referrer_policy else .default,
         };
     }
 
@@ -151,7 +158,9 @@ pub const GlobalScope = union(enum) {
         return attribution.begin(.request, .{
             .label = request_url,
             .detail = resource_type.string(),
-            .root = resource_type == .document,
+            // Only a top-level navigation starts new work. An iframe's
+            // document belongs to the work that inserted or navigated it.
+            .root = resource_type == .document and self.isTopLevel(),
         });
     }
 
@@ -227,16 +236,20 @@ pub const GlobalScope = union(enum) {
                 .loader_id = frame._loader_id,
                 .log_page = &frame.page.log_context,
             },
-            .worker => |worker| .{
-                .scope = self,
-                .url = null,
-                .parent = &worker._frame._http_owner,
-                .frame_id = worker._frame_id,
-                .document_frame_id = worker._frame._frame_id,
-                .root_frame_id = worker.page.frame._frame_id,
-                .loader_id = worker._loader_id,
-                .log_page = &worker.page.log_context,
-                .block_all = worker._frame._http_owner.block_all,
+            .worker => |worker| blk: {
+                // For WorkerGlobalScope.init, which the creating frame calls.
+                const creator = worker._frame.get().?;
+                break :blk .{
+                    .scope = self,
+                    .url = null,
+                    .parent = &creator._http_owner,
+                    .frame_id = worker._frame_id,
+                    .document_frame_id = worker._document_frame_id,
+                    .root_frame_id = worker.page.frame._frame_id,
+                    .loader_id = worker._loader_id,
+                    .log_page = &worker.page.log_context,
+                    .block_all = creator._http_owner.block_all,
+                };
             },
         };
     }

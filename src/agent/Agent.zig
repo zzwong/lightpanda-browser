@@ -178,6 +178,8 @@ conversation: Conversation,
 model: []u8,
 /// Per-turn reasoning budget for LLM turns. Mutable at runtime via `/effort`.
 effort: Config.Effort,
+/// `--temperature`: null leaves the provider's default.
+temperature: ?f32,
 script_file: ?[]const u8,
 /// `--url`: opened before the first turn, so a `--task` run does not spend a
 /// model turn navigating to its own start page.
@@ -258,6 +260,10 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         });
         return error.ConflictingFlags;
     }
+    if (opts.temperature) |t| if (t < 0) {
+        log.fatal(.app, "invalid --temperature", .{ .value = t, .hint = "temperature must be non-negative" });
+        return error.InvalidArgument;
+    };
     if (opts.no_llm and opts.provider != null) {
         log.warn(.app, "ignoring --provider", .{ .reason = "--no-llm takes precedence" });
     }
@@ -374,6 +380,7 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
         .conversation = .init(allocator, system_prompt),
         .model = model,
         .effort = effort,
+        .temperature = opts.temperature,
         .stream_enabled = stream_enabled,
         .script_file = opts.script_file,
         .start_url = opts.url,
@@ -389,6 +396,7 @@ pub fn init(allocator: std.mem.Allocator, app: *App, opts: Config.Agent) !*Agent
 
     try self.ts.init(app);
     errdefer self.ts.deinit();
+    if (app.config.cookieFile()) |path| lp.cookies.loadFromFile(self.ts.session, path);
 
     self.ai_client = if (self.credential) |*c| try zenai.provider.Client.init(lp.io, allocator, c.backend(), c.keySlice(), .{ .base_url = settings.baseUrl(c.provider, opts.base_url), .retry_policy = .long_running, .http_client = &self.ts.browser.app.http_client, .extra_headers = self.extraHeaders(c.provider) }) else null;
     errdefer if (self.ai_client) |c| c.deinit(allocator);
@@ -431,6 +439,7 @@ pub fn deinit(self: *Agent) void {
     self.allocator.free(self.conversation.system_prompt);
     self.conversation.deinit();
     self.model_completion_arena.deinit();
+    if (self.ts.browser.app.config.cookieJarFile()) |path| lp.cookies.saveToFile(&self.ts.session.cookie_jar, path);
     self.ts.deinit();
     if (self.ai_client) |ai_client| ai_client.deinit(self.allocator);
     if (self.credential) |*c| c.deinit(self.allocator);
@@ -798,7 +807,7 @@ fn runRepl(self: *Agent) void {
                     switch (Command.bareLogin(aa, names, has_key) catch continue :repl) {
                         .args => |args| tc.args = args,
                         .prompt => |prompt| {
-                            self.terminal.printInfo("no decision model key (" ++ zenai.decisions.env_hint ++ "); asking the model instead", .{});
+                            self.terminal.printInfo("no decision model key (" ++ App.decision_env_hint ++ "); asking the model instead", .{});
                             _ = self.runPromptTurn(aa, tc.name(), prompt, line);
                             continue :repl;
                         },
@@ -821,7 +830,7 @@ fn runRepl(self: *Agent) void {
                         self.printCommandResult(tc, result);
                         continue :repl;
                     };
-                    self.terminal.printInfo("no decision model key (" ++ zenai.decisions.env_hint ++ "); asking the model instead", .{});
+                    self.terminal.printInfo("no decision model key (" ++ App.decision_env_hint ++ "); asking the model instead", .{});
                     if (!self.runPromptTurn(aa, tc.name(), prompt, line)) {
                         self.printCommandResult(tc, result);
                     }
@@ -1538,6 +1547,7 @@ fn synthesizeScript(self: *Agent, arena: std.mem.Allocator, mode: SynthesisMode)
             .max_tokens = 8192,
             .tool_choice = if (inspect) .auto else .none,
             .effort = bumpedEffort(self.effort).level(),
+            .temperature = self.temperature,
             .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
             .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
             .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
@@ -2161,6 +2171,7 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
             // / mode default, adjustable at runtime via /effort. Ignored by
             // non-thinking models.
             .effort = self.effort.level(),
+            .temperature = self.temperature,
             .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
             // Suppressed turns (e.g. `--save` capture) must keep stdout clean;
             // streaming would bypass the `suppress_answer` guard in `runTurn`.
@@ -2270,6 +2281,7 @@ fn processUserMessage(self: *Agent, input: TurnInput) !?[]const u8 {
                     .none => .none,
                     else => .low,
                 },
+                .temperature = self.temperature,
                 .cancel = .{ .context = @ptrCast(self), .checkFn = checkCancel },
                 .before_request = .{ .context = @ptrCast(self), .callFn = beforeRequest },
                 .after_response = .{ .context = @ptrCast(self), .callFn = afterResponse },
