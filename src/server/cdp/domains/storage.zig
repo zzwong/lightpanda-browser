@@ -50,16 +50,9 @@ const BrowserContextParam = struct { browserContextId: ?[]const u8 = null };
 // no cookies to get or clear.
 fn clearCookies(cmd: *CDP.Command) !void {
     const params = (try cmd.params(BrowserContextParam)) orelse BrowserContextParam{};
-    const bc = cmd.browser_context orelse {
-        if (params.browserContextId != null) return error.BrowserContextNotLoaded;
+    const bc = try cmd.contextForId(params.browserContextId) orelse {
         return cmd.sendResult(null, .{});
     };
-
-    if (params.browserContextId) |browser_context_id| {
-        if (std.mem.eql(u8, browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
 
     bc.session.cookie_jar.clearRetainingCapacity();
 
@@ -68,16 +61,10 @@ fn clearCookies(cmd: *CDP.Command) !void {
 
 fn getCookies(cmd: *CDP.Command) !void {
     const params = (try cmd.params(BrowserContextParam)) orelse BrowserContextParam{};
-    const bc = cmd.browser_context orelse {
-        if (params.browserContextId != null) return error.BrowserContextNotLoaded;
+    const bc = try cmd.contextForId(params.browserContextId) orelse {
         return cmd.sendResult(.{ .cookies = [_]ResCookie{} }, .{});
     };
 
-    if (params.browserContextId) |browser_context_id| {
-        if (std.mem.eql(u8, browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
     bc.session.cookie_jar.removeExpired(null);
     const writer = CookieWriter{ .jar = &bc.session.cookie_jar };
     try cmd.sendResult(.{ .cookies = writer }, .{});
@@ -91,16 +78,7 @@ fn setCookies(cmd: *CDP.Command) !void {
 
     // Cookies set on the default context before any page create it, as
     // Target.createTarget does.
-    const bc = cmd.browser_context orelse blk: {
-        if (params.browserContextId != null) return error.BrowserContextNotLoaded;
-        break :blk try cmd.createBrowserContext();
-    };
-
-    if (params.browserContextId) |browser_context_id| {
-        if (std.mem.eql(u8, browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
+    const bc = try cmd.contextForId(params.browserContextId) orelse try cmd.createBrowserContext();
 
     _ = setCdpCookies(&bc.session.cookie_jar, params.cookies) catch |err| {
         _ = refusal(err) orelse return err;
@@ -340,20 +318,20 @@ test "cdp.Storage: setCookies takes back the cookies getCookies gave" {
     const cookie: CdpCookie = .{ .name = "a", .value = "v", .domain = "example.com", .secure = true, .priority = "High", .sourceScheme = .Secure, .sourcePort = 443 };
     try ctx.processMessage(.{ .id = 1, .method = "Storage.setCookies", .params = .{ .cookies = &[_]CdpCookie{cookie} } });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try testing.expectEqual(1, ctx.cdp().browser_context.?.session.cookie_jar.len);
+    try testing.expectEqual(1, ctx.cdp().defaultContext().?.session.cookie_jar.len);
 
     var expired = cookie;
     expired.expires = 1;
     try ctx.processMessage(.{ .id = 2, .method = "Storage.setCookies", .params = .{ .cookies = &[_]CdpCookie{expired} } });
     try ctx.expectSentResult(null, .{ .id = 2 });
-    try testing.expectEqual(0, ctx.cdp().browser_context.?.session.cookie_jar.len);
+    try testing.expectEqual(0, ctx.cdp().defaultContext().?.session.cookie_jar.len);
 
     // getCookies reports a session cookie with expires: -1.
     var session = cookie;
     session.expires = -1;
     try ctx.processMessage(.{ .id = 5, .method = "Storage.setCookies", .params = .{ .cookies = &[_]CdpCookie{session} } });
     try ctx.expectSentResult(null, .{ .id = 5 });
-    const jar = &ctx.cdp().browser_context.?.session.cookie_jar;
+    const jar = &ctx.cdp().defaultContext().?.session.cookie_jar;
     try testing.expectEqual(1, jar.len);
     var it = jar.iterator();
     try testing.expectEqual(null, it.next().?.expires);
@@ -433,7 +411,7 @@ test "cdp.Storage: cookies of the default context before any target" {
     try ctx.expectSentResult(.{ .cookies = &[_]ResCookie{} }, .{ .id = 1 });
     try ctx.processMessage(.{ .id = 2, .method = "Storage.clearCookies" });
     try ctx.expectSentResult(null, .{ .id = 2 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     // A context the client names must exist.
     try ctx.processMessage(.{ .id = 3, .method = "Storage.getCookies", .params = .{ .browserContextId = "BID-X" } });
@@ -444,7 +422,7 @@ test "cdp.Storage: cookies of the default context before any target" {
         .params = .{ .cookies = &[_]CdpCookie{.{ .name = "a", .value = "b", .domain = "example.com" }}, .browserContextId = "BID-X" },
     });
     try ctx.expectSentError(-31998, "BrowserContextNotLoaded", .{ .id = 4 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     // Playwright's addCookies(): setting cookies creates the default context,
     // and the first target lands in it with its cookies.
@@ -454,10 +432,10 @@ test "cdp.Storage: cookies of the default context before any target" {
         .params = .{ .cookies = &[_]CdpCookie{.{ .name = "a", .value = "b", .domain = "example.com" }} },
     });
     try ctx.expectSentResult(null, .{ .id = 5 });
-    try testing.expectEqual(1, ctx.cdp().browser_context.?.session.cookie_jar.len);
+    try testing.expectEqual(1, ctx.cdp().defaultContext().?.session.cookie_jar.len);
 
     try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual(1, bc.targets.items.len);
     try testing.expectEqual(1, bc.session.cookie_jar.len);
 

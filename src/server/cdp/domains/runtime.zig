@@ -423,7 +423,7 @@ test "cdp.runtime: executionContextsCleared goes to each session that enabled Ru
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const primary = try testing.arena_allocator.dupe(u8, target.session_id.?);
     _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);

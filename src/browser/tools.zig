@@ -2173,7 +2173,7 @@ fn watchLatePopup(session: *lp.Session, popups_before: usize) !void {
             const page = self.session.pendingOrLivePage(self.frame_id) orelse return true;
             if (page.popups.items.len > self.popups_before) return true;
             const browser = self.session.browser;
-            if (!browser.http_client.activity().idle()) return false;
+            if (!self.session.http_client.activity().idle()) return false;
             if (browser.foreground_task_posted.load(.acquire)) return false;
             const next_ms = browser.msToNextBlockingTask() orelse return true;
             return lp.datetime.milliTimestamp(.boot) + next_ms >= self.deadline;

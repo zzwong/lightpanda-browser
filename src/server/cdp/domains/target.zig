@@ -65,17 +65,12 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 }
 
 fn getTargets(cmd: *CDP.Command) !void {
-    // If no context available, return an empty array.
-    const bc = cmd.browser_context orelse {
-        return cmd.sendResult(.{
-            .targetInfos = [_]TargetInfo{},
-        }, .{});
-    };
-
     var infos: std.ArrayList(TargetInfo) = .empty;
-    for (bc.targets.items) |target| {
-        const info = targetInfo(target) orelse continue;
-        try infos.append(cmd.arena, info);
+    for (cmd.cdp.browser_contexts.items) |bc| {
+        for (bc.targets.items) |target| {
+            const info = targetInfo(target) orelse continue;
+            try infos.append(cmd.arena, info);
+        }
     }
     return cmd.sendResult(.{ .targetInfos = infos.items }, .{});
 }
@@ -101,16 +96,9 @@ pub fn sendTargetInfoChanged(target: *const CDP.Target, frame_id: u32) !void {
 }
 
 fn getBrowserContexts(cmd: *CDP.Command) !void {
-    var browser_context_ids: []const []const u8 = undefined;
-    if (cmd.browser_context) |bc| {
-        browser_context_ids = &.{bc.id};
-    } else {
-        browser_context_ids = &.{};
-    }
-
-    return cmd.sendResult(.{
-        .browserContextIds = browser_context_ids,
-    }, .{});
+    var ids: std.ArrayList([]const u8) = .empty;
+    for (cmd.cdp.browser_contexts.items) |bc| try ids.append(cmd.arena, bc.id);
+    return cmd.sendResult(.{ .browserContextIds = ids.items }, .{});
 }
 
 fn createBrowserContext(cmd: *CDP.Command) !void {
@@ -126,16 +114,11 @@ fn createBrowserContext(cmd: *CDP.Command) !void {
         }
     }
 
-    const bc = cmd.createBrowserContext() catch |err| switch (err) {
-        error.AlreadyExists => return cmd.sendError(-32000, "Cannot have more than one browser context at a time", .{}),
-        else => return err,
-    };
+    const bc = try cmd.createBrowserContext();
 
     if (params) |p| {
         if (p.proxyServer) |proxy| {
-            // For now the http client is not in the browser context so we assume there is just 1.
-            try cmd.cdp.browser.http_client.changeProxy(proxy);
-            bc.http_proxy_changed = true;
+            try cmd.httpClient().changeProxy(proxy);
         }
     }
 
@@ -149,17 +132,14 @@ fn disposeBrowserContext(cmd: *CDP.Command) !void {
         browserContextId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return sendContextNotFound(cmd, params.browserContextId);
-    if (std.mem.eql(u8, bc.id, params.browserContextId) == false) {
-        return sendContextNotFound(cmd, params.browserContextId);
-    }
+    const bc = cmd.cdp.findBrowserContext(params.browserContextId) orelse return sendContextNotFound(cmd, params.browserContextId);
 
     // Disposing a context closes its targets; drivers wait on those events.
     // closeTarget removes the target from bc.targets.
     while (bc.targets.items.len > 0) {
         try bc.closeTarget(bc.targets.items[0]);
     }
-    cmd.cdp.disposeBrowserContext();
+    cmd.cdp.disposeContext(bc);
     try cmd.sendResult(null, .{});
 }
 
@@ -180,16 +160,7 @@ fn createTarget(cmd: *CDP.Command) !void {
         // forTab: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse cmd.createBrowserContext() catch |err| switch (err) {
-        error.AlreadyExists => unreachable,
-        else => return err,
-    };
-
-    if (params.browserContextId) |param_browser_context_id| {
-        if (std.mem.eql(u8, param_browser_context_id, bc.id) == false) {
-            return error.UnknownBrowserContextId;
-        }
-    }
+    const bc = try cmd.contextForId(params.browserContextId) orelse try cmd.createBrowserContext();
 
     if (bc.targets.items.len >= CDP.Target.max_targets) {
         const message = try cmd.arena.print("Cannot have more than {d} targets at a time", .{CDP.Target.max_targets});
@@ -267,16 +238,16 @@ fn createTarget(cmd: *CDP.Command) !void {
 // The target the client knows by `target_id`. When there's none, the error
 // is the one of the single-target code: TargetNotLoaded when no target was
 // reported to the client yet, else UnknownTargetId.
-fn resolveTarget(bc: *const CDP.BrowserContext, target_id: []const u8) !*CDP.Target {
-    if (bc.findTarget(target_id)) |target| {
-        return target;
-    }
-    for (bc.targets.items) |target| {
-        if (target.target_id != null) {
-            return error.UnknownTargetId;
+fn resolveTarget(cdp: *const CDP, target_id: []const u8) !*CDP.Target {
+    if (cdp.browser_contexts.items.len == 0) return error.BrowserContextNotLoaded;
+    var reported = false;
+    for (cdp.browser_contexts.items) |bc| {
+        if (bc.findTarget(target_id)) |target| return target;
+        for (bc.targets.items) |target| {
+            if (target.target_id != null) reported = true;
         }
     }
-    return error.TargetNotLoaded;
+    return if (reported) error.UnknownTargetId else error.TargetNotLoaded;
 }
 
 fn attachToTarget(cmd: *CDP.Command) !void {
@@ -285,8 +256,7 @@ fn attachToTarget(cmd: *CDP.Command) !void {
         flatten: bool = true,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const target = try resolveTarget(bc, params.targetId);
+    const target = try resolveTarget(cmd.cdp, params.targetId);
 
     // The first attach becomes the page's primary session, which all
     // Page/Network/... events are emitted to. Later attaches — e.g.
@@ -307,7 +277,7 @@ fn attachToTarget(cmd: *CDP.Command) !void {
         cmd.cdp.resolveSessionId(session_id) orelse return error.UnknownSessionId
     else
         null;
-    const session = try bc.attachSession(target, cmd.cdp.session_id_gen.next(), parent_id, cmd.link);
+    const session = try target.bc.attachSession(target, cmd.cdp.session_id_gen.next(), parent_id, cmd.link);
 
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session.id,
@@ -349,11 +319,10 @@ fn closeTarget(cmd: *CDP.Command) !void {
         return closeStartupTarget(cmd, .{ .success = true });
     }
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const target = try resolveTarget(bc, params.targetId);
+    const target = try resolveTarget(cmd.cdp, params.targetId);
 
     try cmd.sendResult(.{ .success = true }, .{});
-    try bc.closeTarget(target);
+    try target.bc.closeTarget(target);
 }
 
 const startup_target_id = "TID-STARTUP";
@@ -384,8 +353,7 @@ fn getTargetInfo(cmd: *CDP.Command) !void {
     const params = (try cmd.params(Params)) orelse Params{};
 
     if (params.targetId) |param_target_id| {
-        const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-        const target = try resolveTarget(bc, param_target_id);
+        const target = try resolveTarget(cmd.cdp, param_target_id);
         return cmd.sendResult(.{ .targetInfo = targetInfo(target).? }, .{});
     }
 
@@ -417,11 +385,9 @@ fn sendMessageToTarget(cmd: *CDP.Command) !void {
         sessionId: []const u8,
     })) orelse return error.InvalidParams;
 
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    if (bc.targets.items.len == 0) {
-        return error.TargetNotLoaded;
-    }
-    if (bc.attached_sessions.contains(params.sessionId) == false) {
+    if (cmd.cdp.findAttachedSession(params.sessionId) == null) {
+        const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+        if (bc.targets.items.len == 0) return error.TargetNotLoaded;
         return error.UnknownSessionId;
     }
 
@@ -447,7 +413,7 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
     // A browser session detaches alone: the other sessions keep working.
     if (params.sessionId) |session_id| {
         if (cmd.cdp.browser_sessions.swapRemove(session_id)) {
-            if (cmd.browser_context) |bc| {
+            for (cmd.cdp.browser_contexts.items) |bc| {
                 for (bc.targets.items) |target| {
                     target.fetchDisableForSession(session_id);
                 }
@@ -459,30 +425,17 @@ fn detachFromTarget(cmd: *CDP.Command) !void {
         }
     }
 
-    const bc = cmd.browser_context orelse {
-        return cmd.sendResult(null, .{});
-    };
+    if (cmd.browser_context == null) return cmd.sendResult(null, .{});
 
-    // Without a sessionId, detach the target's primary session (if any).
-    // Without a targetId either, the target is the command's: the one of
-    // the session it was sent through, else the first one.
-    const requested_session_id: ?[]const u8 = blk: {
-        // params.sessionId is set, ignore targetId.
-        if (params.sessionId) |session_id| {
-            break :blk session_id;
-        }
-
-        if (params.targetId) |target_id| {
-            const target = try resolveTarget(bc, target_id);
-            break :blk target.session_id;
-        }
-
-        const target = cmd.target() catch break :blk null;
+    // A session id takes precedence over a target id, even across contexts.
+    const requested_session_id: ?[]const u8 = params.sessionId orelse blk: {
+        const target = if (params.targetId) |id_| try resolveTarget(cmd.cdp, id_) else cmd.target() catch break :blk null;
         break :blk target.session_id;
     };
 
     if (requested_session_id) |requested| {
-        const session = bc.attached_sessions.get(requested) orelse return error.UnknownSessionId;
+        const session = cmd.cdp.findAttachedSession(requested) orelse return error.UnknownSessionId;
+        const bc = session.target.bc;
         if (session.link != cmd.link) {
             // another connection's (via -experimental-features sharedbrowser)
             return error.UnknownSessionId;
@@ -554,7 +507,7 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 
     if (cmd.cdp.target_auto_attach == false) {
         // detach from all currently attached targets.
-        if (cmd.browser_context) |bc| {
+        for (cmd.cdp.browser_contexts.items) |bc| {
             for (bc.targets.items) |target| {
                 const session_id = target.session_id orelse continue;
                 target.fetchDisableForSession(session_id);
@@ -568,20 +521,19 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
         return;
     }
 
-    // autoAttach is set to true, we must attach to all existing targets.
-    if (cmd.browser_context) |bc| {
-        for (bc.targets.items) |target| {
-            if (target.target_id != null) {
-                continue;
-            }
-            if (target.mainFrame()) |frame| {
-                // the target_id == the frame_id of the "root" frame
-                target.target_id = id.toFrameId(frame._frame_id);
+    // Browser-level auto-attach covers pages in every live context.
+    if (cmd.cdp.browser_contexts.items.len > 0) {
+        for (cmd.cdp.browser_contexts.items) |bc| {
+            for (bc.targets.items) |target| {
+                if (target.session_id != null) continue;
+                if (target.target_id == null) {
+                    const frame = target.mainFrame() orelse continue;
+                    target.target_id = id.toFrameId(frame._frame_id);
+                }
                 try doAttachtoTarget(cmd, target, cmd.link);
             }
         }
-        try cmd.sendResult(null, .{});
-        return;
+        return cmd.sendResult(null, .{});
     }
 
     // This is a hack. Puppeteer, and probably others, expect the Browser to
@@ -679,14 +631,18 @@ test "cdp.target: createBrowserContext" {
     {
         try ctx.processMessage(.{ .id = 4, .method = "Target.createBrowserContext" });
         try ctx.expectSentResult(.{
-            .browserContextId = ctx.cdp().browser_context.?.id,
+            .browserContextId = ctx.cdp().defaultContext().?.id,
         }, .{ .id = 4, .session_id = null });
     }
 
     {
-        // we already have one now
+        const first = ctx.cdp().defaultContext().?;
         try ctx.processMessage(.{ .id = 5, .method = "Target.createBrowserContext" });
-        try ctx.expectSentError(-32000, "Cannot have more than one browser context at a time", .{ .id = 5 });
+        const second = ctx.cdp().browser_contexts.items[1];
+        try ctx.expectSentResult(.{ .browserContextId = second.id }, .{ .id = 5 });
+        try testing.expect(first != second);
+        try testing.expect(first.session != second.session);
+        try testing.expect(first.session.http_client != second.session.http_client);
     }
 }
 
@@ -716,7 +672,7 @@ test "cdp.target: disposeBrowserContext" {
             .params = .{ .browserContextId = "BID-20" },
         });
         try ctx.expectSentResult(null, .{ .id = 9 });
-        try testing.expectEqual(null, ctx.cdp().browser_context);
+        try testing.expectEqual(null, ctx.cdp().defaultContext());
     }
 }
 
@@ -726,7 +682,7 @@ test "cdp.target: disposeBrowserContext detaches target sessions" {
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const target_id = target.target_id.?;
     const context_id = try testing.arena_allocator.dupe(u8, bc.id);
@@ -761,11 +717,11 @@ test "cdp.target: disposeBrowserContext detaches target sessions" {
     }, .{});
     try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{});
     try ctx.expectSentResult(null, .{ .id = 5 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     // The connection remains usable; stale target/session IDs are not reused.
     try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const new_target = try testing.firstTarget(&ctx.cdp().browser_context.?);
+    const new_target = try testing.firstTarget(ctx.cdp().defaultContext().?);
     try testing.expect(!std.mem.eql(u8, &target_id, &new_target.target_id.?));
     try testing.expect(!std.mem.eql(u8, primary_id, new_target.session_id.?));
 }
@@ -775,7 +731,7 @@ test "cdp.target: disposeBrowserContext destroys an unattached target" {
     defer ctx.deinit();
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const target_id = target.target_id.?;
     const context_id = try testing.arena_allocator.dupe(u8, bc.id);
@@ -797,7 +753,7 @@ test "cdp.target: disposeBrowserContext after closeTarget does not repeat events
     defer ctx.deinit();
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target_id = (try testing.firstTarget(bc)).target_id.?;
     const context_id = try testing.arena_allocator.dupe(u8, bc.id);
 
@@ -826,8 +782,8 @@ test "cdp.target: createTarget assigns unique IDs across BrowserContexts (issue 
         .method = "Target.createTarget",
         .params = .{ .url = "about:blank" },
     });
-    const target_id_1 = (try testing.firstTarget(&ctx.cdp().browser_context.?)).target_id.?;
-    const bc_id_1 = ctx.cdp().browser_context.?.id;
+    const target_id_1 = (try testing.firstTarget(ctx.cdp().defaultContext().?)).target_id.?;
+    const bc_id_1 = ctx.cdp().defaultContext().?.id;
 
     // Dispose the first context.
     try ctx.processMessage(.{
@@ -835,7 +791,7 @@ test "cdp.target: createTarget assigns unique IDs across BrowserContexts (issue 
         .method = "Target.disposeBrowserContext",
         .params = .{ .browserContextId = bc_id_1 },
     });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     // Cycle 2: create another context + target. The new target_id must
     // differ from cycle 1's -- duplicates here are exactly what Playwright
@@ -845,7 +801,7 @@ test "cdp.target: createTarget assigns unique IDs across BrowserContexts (issue 
         .method = "Target.createTarget",
         .params = .{ .url = "about:blank" },
     });
-    const target_id_2 = (try testing.firstTarget(&ctx.cdp().browser_context.?)).target_id.?;
+    const target_id_2 = (try testing.firstTarget(ctx.cdp().defaultContext().?)).target_id.?;
 
     try testing.expect(!std.mem.eql(u8, &target_id_1, &target_id_2));
 }
@@ -857,7 +813,7 @@ test "cdp.target: createTarget" {
         try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
 
         // should create a browser context
-        const bc = &ctx.cdp().browser_context.?;
+        const bc = ctx.cdp().defaultContext().?;
         try ctx.expectSentEvent("Target.targetCreated", .{ .targetInfo = .{ .url = "about:blank", .title = "", .attached = false, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = (try testing.firstTarget(bc)).target_id.? } }, .{});
     }
 
@@ -869,7 +825,7 @@ test "cdp.target: createTarget" {
         try ctx.processMessage(.{ .id = 10, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
 
         // should create a browser context
-        const bc = &ctx.cdp().browser_context.?;
+        const bc = ctx.cdp().defaultContext().?;
         const target = try testing.firstTarget(bc);
         try ctx.expectSentEvent("Target.targetCreated", .{ .targetInfo = .{ .url = "about:blank", .title = "", .attached = false, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = target.target_id.? } }, .{});
         try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = target.session_id.?, .targetInfo = .{ .url = "about:blank", .title = "", .attached = true, .type = "page", .canAccessOpener = false, .browserContextId = bc.id, .targetId = target.target_id.? } }, .{});
@@ -903,7 +859,7 @@ test "cdp.target: history.state on freshly created blank target doesn't crash" {
 
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const session_id = (try testing.firstTarget(bc)).session_id.?;
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
@@ -919,7 +875,7 @@ test "cdp.target: navigation.currentEntry on freshly created blank target doesn'
 
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const session_id = (try testing.firstTarget(bc)).session_id.?;
 
     try ctx.processMessage(.{ .id = 42, .method = "Runtime.enable", .sessionId = session_id });
@@ -939,10 +895,10 @@ test "cdp.target: attachToBrowserTarget then createTarget" {
     try ctx.processMessage(.{ .id = 1, .method = "Target.attachToBrowserTarget" });
     try ctx.expectSentEvent("Target.attachedToTarget", .{ .sessionId = "BSID-1", .targetInfo = .{ .targetId = "browser", .title = "", .url = "", .attached = true, .type = "browser", .canAccessOpener = false } }, .{});
     try ctx.expectSentResult(.{ .sessionId = "BSID-1" }, .{ .id = 1 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.createBrowserContext" });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try ctx.expectSentResult(.{ .browserContextId = bc.id }, .{ .id = 2 });
     try testing.expectEqual(0, bc.targets.items.len);
 
@@ -1467,7 +1423,7 @@ fn createTargets(ctx: *testing.TestContext, count: usize) ![]*CDP.Target {
     for (0..count) |i| {
         try ctx.processMessage(.{ .id = 100 + i, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
     }
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual(count, bc.targets.items.len);
     return bc.targets.items;
 }
@@ -1590,7 +1546,7 @@ test "cdp.target: closing a target keeps the others" {
     try ctx.expectSentResult(.{ .success = true }, .{ .id = 2 });
     try ctx.expectSentEvent("Target.targetDestroyed", .{ .targetId = &a_target_id }, .{});
 
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual(1, bc.targets.items.len);
     try testing.expectEqual(b, try testing.firstTarget(bc));
 
@@ -1609,7 +1565,7 @@ test "cdp.target: a page with a popup navigates in place, and closing it closes 
     const a = (try createTargets(&ctx, 1))[0];
     const a_target_id = a.target_id.?;
     const session_id = a.session_id.?;
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try navigateTarget(&ctx, a, 2, "cdp/dom1.html");
 
     try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .sessionId = session_id, .params = .{ .expression = "window.w = window.open('about:blank', 'p'); 1" } });
@@ -1677,7 +1633,7 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
     defer ctx.deinit();
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const first = try testing.firstTarget(bc);
     try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &first.target_id.? } });
     const first_session_id = first.session_id.?;
@@ -1693,6 +1649,131 @@ test "cdp.target: setAutoAttach on a page session doesn't attach new pages" {
     try ctx.processMessage(.{ .id = 5, .method = "Target.attachToTarget", .params = .{ .targetId = &second.target_id.? } });
     try ctx.expectSentResult(.{ .sessionId = second.session_id.? }, .{ .id = 5 });
     try testing.expectEqual(2, bc.attached_sessions.count());
+}
+
+test "cdp.target: concurrent contexts route storage and preserve peer pages" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    const first = try cdp.createBrowserContext();
+    const second = try cdp.createBrowserContext();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.getBrowserContexts" });
+    try ctx.expectSentResult(.{ .browserContextIds = &[_][]const u8{ first.id, second.id } }, .{ .id = 1 });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank", .browserContextId = first.id } });
+    try ctx.processMessage(.{ .id = 3, .method = "Target.createTarget", .params = .{ .url = "about:blank", .browserContextId = second.id } });
+    const a = try testing.firstTarget(first);
+    const b = try testing.firstTarget(second);
+    try testing.expect(a.group_id != b.group_id);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.getTargets" });
+    try ctx.expectSentResult(.{ .targetInfos = [_]TargetInfo{ targetInfo(a).?, targetInfo(b).? } }, .{ .id = 4 });
+    try ctx.processMessage(.{ .id = 5, .method = "Storage.setCookies", .params = .{ .browserContextId = first.id, .cookies = &.{.{ .name = "owner", .value = "first", .url = "https://example.test/" }} } });
+    try ctx.processMessage(.{ .id = 6, .method = "Storage.setCookies", .params = .{ .browserContextId = second.id, .cookies = &.{.{ .name = "owner", .value = "second", .url = "https://example.test/" }} } });
+    try std.testing.expectEqualStrings("first", first.session.cookie_jar.siteCookies("example.test")[0].value);
+    try std.testing.expectEqualStrings("second", second.session.cookie_jar.siteCookies("example.test")[0].value);
+    try ctx.processMessage(.{ .id = 7, .method = "Browser.grantPermissions", .params = .{ .browserContextId = second.id, .permissions = &[_][]const u8{"geolocation"} } });
+    try ctx.expectSentResult(null, .{ .id = 7 });
+    try testing.expectEqual(null, first.session.permissions.get("geolocation"));
+    try testing.expectEqual(.granted, second.session.permissions.get("geolocation").?);
+
+    // Both kinds of popup belong to the opener's browser context, even
+    // when noopener puts the popup in a separate PageGroup.
+    const opener = a.mainFrame().?;
+    const popup = try opener.openPopup(.{ .url = "about:blank", .name = "", .opener = opener.window });
+    const noopener = try opener.openPopup(.{ .url = "about:blank", .name = "", .opener = null });
+    try testing.expect(popup.page.group != noopener.page.group);
+    try testing.expectEqual(first.session, popup.page.group.session);
+    try testing.expectEqual(first.session, noopener.page.group.session);
+    try testing.expectEqual(3, first.targets.items.len);
+    try testing.expectEqual(1, second.targets.items.len);
+
+    try ctx.processMessage(.{ .id = 8, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = first.id } });
+    try ctx.expectSentResult(null, .{ .id = 8 });
+    try testing.expectEqual(1, cdp.browser_contexts.items.len);
+    try testing.expect(cdp.defaultContext().? == second);
+    try cdp.tick();
+    try testing.expect(b.mainFrame() != null);
+    try std.testing.expectEqualStrings("second", second.session.cookie_jar.siteCookies("example.test")[0].value);
+}
+
+test "cdp.target: sessionId takes precedence over a peer targetId when detaching" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    const first = try cdp.createBrowserContext();
+    const second = try cdp.createBrowserContext();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .browserContextId = first.id } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .browserContextId = second.id } });
+    const a = try testing.firstTarget(first);
+    const b = try testing.firstTarget(second);
+    try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
+    try testing.expect(a.session_id != null and b.session_id != null);
+    const a_sid = try testing.arena_allocator.dupe(u8, a.session_id.?);
+    const b_sid = try testing.arena_allocator.dupe(u8, b.session_id.?);
+    try ctx.processMessage(.{ .id = 4, .method = "Target.detachFromTarget", .params = .{ .targetId = &a.target_id.?, .sessionId = b_sid } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try testing.expect(first.attached_sessions.contains(a_sid));
+    try testing.expect(!second.attached_sessions.contains(b_sid));
+}
+
+test "cdp.target: a disposed context cannot run queued timer or promise callbacks" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    const first = try ctx.loadBrowserContext(.{ .id = "BID-TIMER", .url = "cdp/dom1.html" });
+    const frame = (try testing.firstTarget(first)).mainFrame().?;
+    {
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        _ = try scope.local.exec("globalThis.ranAfterClose = false; globalThis.promiseAfterClose = false; setTimeout(() => ranAfterClose = true, 0); Promise.resolve().then(() => promiseAfterClose = true)", null);
+    }
+    try ctx.processMessage(.{ .id = 1, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = first.id } });
+    try cdp.browser.runMacrotasks();
+    {
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        try testing.expect(!(try scope.local.exec("ranAfterClose || promiseAfterClose", null)).toBool());
+    }
+    try cdp.tick();
+}
+
+test "cdp.target: a selector wait advances a peer context's response" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    const first = try cdp.createBrowserContext();
+    const second = try cdp.createBrowserContext();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .browserContextId = first.id } });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .browserContextId = second.id, .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" } });
+    try ctx.processMessage(.{ .id = 3, .method = "LP.waitForSelector", .params = .{ .selector = ".missing", .timeout = 1000 } });
+    const frame = (try testing.firstTarget(second)).mainFrame().?;
+    {
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        try testing.expect((try scope.local.exec("document.querySelector('p')?.textContent === '1'", null)).toBool());
+    }
+    try ctx.expectSentError(-31998, "InternalError", .{ .id = 3 });
+}
+
+test "cdp.target: a peer timer does not block an idle context's done wait" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    _ = try ctx.loadBrowserContext(.{ .session_id = "SID-IDLE", .url = "cdp/dom1.html" });
+    const second = try cdp.createBrowserContext();
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .browserContextId = second.id } });
+    const frame = (try testing.firstTarget(second)).mainFrame().?;
+    {
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        _ = try scope.local.exec("globalThis.peerTimerFired = false; setTimeout(() => peerTimerFired = true, 1000)", null);
+    }
+    try ctx.processMessage(.{ .id = 2, .method = "LP.waitUntil", .sessionId = "SID-IDLE", .params = .{ .until = "done", .timeout = 100 } });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-IDLE" });
+    try testing.expect(second.session.browser.hasMacrotasks());
 }
 
 test "cdp.target: closeTarget closes the STARTUP placeholder" {
@@ -1722,7 +1803,7 @@ test "cdp.target: closeTarget closes the STARTUP placeholder" {
 
     // Real targets are unaffected.
     try ctx.processMessage(.{ .id = 6, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    try testing.expectEqual(1, ctx.cdp().browser_context.?.targets.items.len);
+    try testing.expectEqual(1, ctx.cdp().defaultContext().?.targets.items.len);
 }
 
 test "cdp.target: Page.close on the STARTUP session closes the placeholder" {
