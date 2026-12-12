@@ -362,6 +362,55 @@ pub const ToolError = error{
     OutOfMemory,
 };
 
+/// Every way a tool call can fail, named for clients that branch on it
+/// rather than read the message. MCP reports the tag as
+/// `_meta["io.lightpanda/errorCode"]`, so the tag names are a public
+/// contract: add to the list, never rename.
+pub const ErrorCode = enum {
+    no_page,
+    /// Telemetry counts it as `invalid_params`.
+    invalid_params,
+    invalid_selector,
+    invalid_node_type,
+    /// Page script threw or its promise rejected.
+    script_error,
+    action_refused,
+    node_not_found,
+    navigation_failed,
+    navigation_timeout,
+    cancelled,
+    timeout,
+    internal_error,
+    out_of_memory,
+    /// The REPL falls back to a chat model for the tools that have a prompt
+    /// form; every other caller just reports it.
+    missing_api_key,
+    /// goto over MCP: the page answered 4xx/5xx.
+    http_error,
+    /// goto over MCP: a bot challenge answered instead of the page.
+    blocked,
+    /// An in-band failure nothing names more precisely.
+    tool_error,
+};
+
+pub fn errorCode(err: ToolError) ErrorCode {
+    return switch (err) {
+        error.FrameNotLoaded => .no_page,
+        error.InvalidParams => .invalid_params,
+        error.InvalidSelector => .invalid_selector,
+        error.InvalidNodeType => .invalid_node_type,
+        error.ScriptError => .script_error,
+        error.ActionRefused => .action_refused,
+        error.NodeNotFound => .node_not_found,
+        error.NavigationFailed => .navigation_failed,
+        error.NavigationTimeout => .navigation_timeout,
+        error.Cancelled => .cancelled,
+        error.Timeout => .timeout,
+        error.InternalError => .internal_error,
+        error.OutOfMemory => .out_of_memory,
+    };
+}
+
 /// LLM-facing message for a tool failure. Bare error names leave the model
 /// retrying blind; spell out the recovery for errors it can act on.
 pub fn errorMessage(err: ToolError) []const u8 {
@@ -382,13 +431,10 @@ pub fn errorMessage(err: ToolError) []const u8 {
     };
 }
 
-/// Outcome of running a tool against the page. Operational failures (OOM,
-/// missing page, invalid params) come out as Zig errors on the enclosing
-/// `!ToolResult`; `is_error = true` is the in-band signal for a JS-level
-/// failure (V8 caught a throw inside `evaluate`/`extract`) or any failure whose
-/// message carries detail the model needs — the LLM consumes `text` either way
-/// to self-correct. Non-evaluate tools always set `is_error =
-/// false` on success.
+/// Outcome of running a tool against the page. A failure with a fixed message
+/// (`errorMessage`) comes out as a Zig error on the enclosing `!ToolResult`;
+/// `is_error = true` is the in-band signal for one whose text carries detail
+/// the model needs.
 pub const ToolResult = struct {
     text: []const u8,
     is_error: bool = false,
@@ -413,21 +459,14 @@ pub const ToolResult = struct {
     /// The engine that answered a `search`, or the last one that failed: with
     /// `.auto`, which keys are set doesn't say which one it was.
     search_engine: ?[]const u8 = null,
-    /// Set when a caller acts on an in-band failure's kind rather than only
-    /// reporting its text. Implies `is_error`.
-    failure: ?FailureKind = null,
+    /// What an in-band failure was, when something names it. Implies
+    /// `is_error`; without it a client sees `tool_error`.
+    failure: ?ErrorCode = null,
 
-    const FailureKind = enum {
-        /// Telemetry counts it as `invalid_params`.
-        invalid_params,
-        /// The REPL falls back to a chat model for the tools that have a
-        /// prompt form; every other caller just reports it.
-        missing_api_key,
-        navigation_failed,
-        /// Page script threw or its promise rejected.
-        script,
-        action_refused,
-    };
+    pub fn errorCode(self: *const ToolResult) ?ErrorCode {
+        if (!self.is_error) return null;
+        return self.failure orelse .tool_error;
+    }
 
     fn invalidParams(text: []const u8) ToolResult {
         return .{ .text = text, .is_error = true, .failure = .invalid_params };
@@ -1003,14 +1042,20 @@ fn weaknessNote(arena: std.mem.Allocator, frame: *const lp.Frame) !?[]const u8 {
     return try std.mem.join(arena, " ", notes.items);
 }
 
+/// A document arrived, but not the one asked for: an error page or a bot
+/// challenge.
+pub fn navError(frame: *const lp.Frame) ?enum { http_error, blocked } {
+    if (frame._bot_challenge != null) return .blocked;
+    const status = frame._http_status orelse return null;
+    return if (status >= 400) .http_error else null;
+}
+
 /// Error and challenge pages would otherwise read as the requested content.
 fn navErrorNote(arena: std.mem.Allocator, frame: *const lp.Frame) !?[]const u8 {
-    if (frame._bot_challenge) |challenge| {
-        return try arena.print("Blocked by a {s} bot challenge (HTTP {s}): this is not the requested content.", .{ @tagName(challenge), navStatus(arena, frame) });
-    }
-    const status = frame._http_status orelse return null;
-    if (status < 400) return null;
-    return try arena.print("HTTP {s}: this is likely an error or rate-limit page, not the requested content.", .{navStatus(arena, frame)});
+    return switch (navError(frame) orelse return null) {
+        .blocked => try arena.print("Blocked by a {s} bot challenge (HTTP {s}): this is not the requested content.", .{ @tagName(frame._bot_challenge.?), navStatus(arena, frame) }),
+        .http_error => try arena.print("HTTP {s}: this is likely an error or rate-limit page, not the requested content.", .{navStatus(arena, frame)}),
+    };
 }
 
 fn execGoto(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
@@ -1588,11 +1633,18 @@ fn settleScriptNavigation(arena: std.mem.Allocator, session: *lp.Session, regist
 
 fn execExtract(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError!ToolResult {
     const Params = struct {
-        schema: []const u8,
+        schema: std.json.Value,
         save: ?[]const u8 = null,
     };
     const args = try parseArgs(Params, arena, arguments);
-    const result = try extract(arena, session, registry, args.schema);
+    // The schema used to be declared as a JSON string; scripts and clients
+    // written against that still send one.
+    const schema = switch (args.schema) {
+        .string => |s| s,
+        .object => std.json.Stringify.valueAlloc(arena, args.schema, .{}) catch return ToolError.OutOfMemory,
+        else => return ToolError.InvalidParams,
+    };
+    const result = try extract(arena, session, registry, schema);
 
     if (!result.is_error) if (args.save) |name| {
         bridgeStoreSet(session.browser.app.allocator, &session.bridge_store, name, result.text) catch |err| switch (err) {
@@ -1780,7 +1832,7 @@ fn runEval(
 
     const js_result = ls.local.compileAndRun(script, null) catch |err| {
         if (err == error.CompilationError) if (fallback) |fb| return runEval(arena, page, fb, null, pending_out, encoding);
-        return .{ .text = try formatJsError(arena, &try_catch, err), .is_error = true, .failure = .script };
+        return .{ .text = try formatJsError(arena, &try_catch, err), .is_error = true, .failure = .script_error };
     };
 
     if (js_result.isPromise()) {
@@ -1796,7 +1848,7 @@ fn runEval(
 
     const text = evalResultText(arena, js_result, encoding) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try formatJsError(arena, &try_catch, err), .is_error = true, .failure = .script },
+        else => return .{ .text = try formatJsError(arena, &try_catch, err), .is_error = true, .failure = .script_error },
     };
     return .{ .text = text };
 }
@@ -1808,9 +1860,9 @@ fn settledResult(arena: std.mem.Allocator, promise: lp.js.Promise, try_catch: *l
     if (!rejected and settled.isUndefined()) return .{ .text = if (encoding == .json) "null" else "" };
     const text = (if (rejected) settled.toStringSliceWithAlloc(arena) else evalResultText(arena, settled, encoding)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try formatJsError(arena, try_catch, err), .is_error = true, .failure = .script },
+        else => return .{ .text = try formatJsError(arena, try_catch, err), .is_error = true, .failure = .script_error },
     };
-    return .{ .text = text, .is_error = rejected, .failure = if (rejected) .script else null };
+    return .{ .text = text, .is_error = rejected, .failure = if (rejected) .script_error else null };
 }
 
 /// Runs `page` until `promise` settles. Returns the error result when it
@@ -1999,9 +2051,8 @@ pub fn mapActionError(err: anytype) ToolError {
 /// If the previous action queued a navigation (form submit, link click,
 /// Enter on an input), drive the runner until it completes or times out.
 fn awaitQueuedNavigation(session: *lp.Session) ToolError!void {
-    // Runner waits are keyed by Page root (a popup lives on its opener's
-    // Page). Read it before processing: a synthetic root navigation frees
-    // the Page in place.
+    // Runner waits are keyed by Page root. Read it before processing: a
+    // synthetic root navigation frees the Page in place.
     const frame = session.currentFrame() orelse return;
     const root_frame_id = frame.page.frame._frame_id;
     const navigated = session.processQueuedNavigation() catch return ToolError.InternalError;
@@ -2034,7 +2085,7 @@ pub const ActionScope = struct {
 
 pub fn beginAction(session: *lp.Session) ActionScope {
     const frame = session.currentFrame();
-    return .{ .frame = frame, .popups = if (frame) |f| f.page.popups.items.len else 0 };
+    return .{ .frame = frame, .popups = if (frame) |f| session.popupOwner(f.page).popups.items.len else 0 };
 }
 
 /// Where a settled action left the page.
@@ -2055,8 +2106,8 @@ pub fn settleAction(session: *lp.Session, registry: *NodeRegistry, scope: Action
 
     // Skipped after a navigation: the new page's timers would hold the watch
     // for its full budget, and the old page's pending popup died with it.
-    if (scope.await_late_popup and page == before and page.page.popups.items.len == scope.popups) {
-        watchPopups(session, scope.popups, .done, late_popup_budget_ms) catch |err| switch (err) {
+    if (scope.await_late_popup and page == before and session.popupOwner(page.page).popups.items.len == scope.popups) {
+        watchLatePopup(session, scope.popups) catch |err| switch (err) {
             // A cancel must not come out as a plain "Clicked".
             error.Cancelled => return ToolError.Cancelled,
             // Best effort: any other tick error just ends the watch.
@@ -2067,17 +2118,22 @@ pub fn settleAction(session: *lp.Session, registry: *NodeRegistry, scope: Action
     }
 
     var note: []const u8 = "";
-    if (page.page.popups.items.len > scope.popups) {
+    const popups = session.popupOwner(page.page).popups.items;
+    if (popups.len > scope.popups) {
         // The action opened a new window (target=_blank or window.open).
         // Follow it, as a user whose click opened a tab would.
+        const popup_id = popups[popups.len - 1];
         var runner = session.runner(.{});
-        runner.waitForFrame(page.page.frame._frame_id, 10000, .{ .until = .networkidle }) catch |err|
-            return if (err == error.Cancelled) ToolError.Cancelled else ToolError.NavigationFailed;
+        runner.waitForFrame(popup_id, 10000, .{ .until = .networkidle }) catch |err| switch (err) {
+            error.Cancelled => return ToolError.Cancelled,
+            // it closed itself while loading
+            error.FrameNotFound => {},
+            else => return ToolError.NavigationFailed,
+        };
         page = try requireFrame(session);
-        const popups = page.page.popups.items;
-        if (popups.len > scope.popups) {
-            page = popups[popups.len - 1];
-            session.followPopup(.{ .frame_id = page._frame_id, .explicit = false });
+        if (session.findFrameByFrameId(popup_id)) |popup| {
+            page = popup;
+            session.followPopup(.{ .frame_id = popup_id, .explicit = false });
             registry.reset();
             note = " Opened a new window; tools now act on it.";
         }
@@ -2102,6 +2158,40 @@ fn drainNavigation(session: *lp.Session, registry: *NodeRegistry, before: ?*lp.F
 // nothing; a busy one pays at most this.
 const late_popup_budget_ms = 1000;
 
+/// Watch for a window the action opens late. Ends once one opens, or once
+/// nothing could still open one inside the budget: an unrelated timer due
+/// after the deadline must not hold the watch for its full length.
+fn watchLatePopup(session: *lp.Session, popups_before: usize) !void {
+    const frame = session.currentFrame() orelse return;
+    const Watch = struct {
+        session: *lp.Session,
+        frame_id: u32,
+        popups_before: usize,
+        deadline: u64,
+
+        pub fn met(self: @This()) !bool {
+            const page = self.session.pendingOrLivePage(self.frame_id) orelse return true;
+            if (page.popups.items.len > self.popups_before) return true;
+            const browser = self.session.browser;
+            if (!self.session.http_client.activity().idle()) return false;
+            if (browser.foreground_task_posted.load(.acquire)) return false;
+            const next_ms = browser.msToNextBlockingTask() orelse return true;
+            return lp.datetime.milliTimestamp(.boot) + next_ms >= self.deadline;
+        }
+    };
+    const watch: Watch = .{
+        .session = session,
+        .frame_id = session.popupOwner(frame.page).frame._frame_id,
+        .popups_before = popups_before,
+        .deadline = lp.datetime.milliTimestamp(.boot) + late_popup_budget_ms,
+    };
+    var runner = session.runner(.{});
+    runner.waitUntil(watch.frame_id, late_popup_budget_ms, watch) catch |err| switch (err) {
+        error.Timeout => {},
+        else => return err,
+    };
+}
+
 /// Wait for `until`, ending early once the page opens a window. The runner
 /// re-resolves the page each tick, so a navigation mid-wait can't leave it
 /// reading a freed Page.
@@ -2109,7 +2199,7 @@ pub fn watchPopups(session: *lp.Session, popups_before: usize, until: lp.Config.
     const frame = session.currentFrame() orelse return;
     var runner = session.runner(.{});
     var conditions = [_]lp.Session.Runner.WaitCondition{.{
-        .frame_id = frame.page.frame._frame_id,
+        .frame_id = session.popupOwner(frame.page).frame._frame_id,
         .until = until,
         .popups_above = popups_before,
     }};
@@ -2130,6 +2220,7 @@ fn execClick(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
     const Params = struct {
         backendNodeId: ?NodeRegistry.Id = null,
         selector: ?[]const u8 = null,
+        waitForPopup: bool = true,
     };
     const args = try parseArgs(Params, arena, arguments);
     const resolved = try resolveTarget(session, registry, args.selector, args.backendNodeId);
@@ -2138,7 +2229,7 @@ fn execClick(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
     const caveat = clickCaveat(resolved);
 
     var scope = beginAction(session);
-    scope.await_late_popup = true;
+    scope.await_late_popup = args.waitForPopup;
 
     lp.actions.click(resolved.node, resolved.page) catch |err| return mapActionError(err);
 
@@ -2340,6 +2431,7 @@ fn execHover(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
 fn execPress(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
     const Params = struct {
         key: []const u8,
+        waitForPopup: bool = true,
         selector: ?[]const u8 = null,
         backendNodeId: ?NodeRegistry.Id = null,
     };
@@ -2357,7 +2449,7 @@ fn execPress(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
     }
 
     var scope = beginAction(session);
-    scope.await_late_popup = true;
+    scope.await_late_popup = args.waitForPopup;
 
     lp.actions.press(target_node, args.key, page) catch |err| return mapActionError(err);
 
@@ -2494,9 +2586,10 @@ fn execGetEnv(arena: std.mem.Allocator, arguments: ?std.json.Value) ToolError![]
     const Params = struct { name: ?[]const u8 = null };
     const args = try parseArgsOrDefault(Params, arena, arguments);
 
+    // Never the value: it would land in the model's context. `substituteStringArgs`
+    // also skips `getEnv` so `$LP_*` in `name` is never expanded.
     if (args.name) |name| {
-        if (lookupLpEnv(name)) |value| return value;
-        return arena.print("Environment variable '{s}' is not set", .{name}) catch ToolError.InternalError;
+        return if (lookupLpEnv(name) != null) "Set." else "Not set. Only LP_* variables are visible.";
     }
 
     const env_names = lpEnvNames(arena) catch return ToolError.InternalError;
@@ -2540,12 +2633,12 @@ const PopupEntry = struct {
 fn execPopups(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError!ToolResult {
     const Params = struct { follow: ?u32 = null };
     const args = try parseArgsOrDefault(Params, arena, arguments);
-    const page = try requireFrame(session);
+    const owner = session.popupOwner((try requireFrame(session)).page);
 
     if (args.follow) |frame_id| {
-        // Windows only: an iframe has a parent.
-        const target = page.page.findFrameByFrameId(frame_id);
-        if (target == null or target.?.parent != null) {
+        // Windows only: the page's own or one it opened.
+        const is_window = frame_id == owner.frame._frame_id or std.mem.findScalar(u32, owner.popups.items, frame_id) != null;
+        if (!is_window or session.findFrameByFrameId(frame_id) == null) {
             return .{ .text = try arena.print("no window with id {d}; call popups for the current ids", .{frame_id}), .is_error = true };
         }
         session.followPopup(.{ .frame_id = frame_id, .explicit = true });
@@ -2553,25 +2646,27 @@ fn execPopups(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeReg
     }
 
     const current_id: ?u32 = if (session.currentFrame()) |f| f._frame_id else null;
-    const root = &page.page.frame;
-    const entries = arena.alloc(PopupEntry, page.page.popups.items.len + 1) catch return ToolError.InternalError;
-    entries[0] = .{
+    const root = &owner.frame;
+    var entries = std.ArrayList(PopupEntry).initCapacity(arena, owner.popups.items.len + 1) catch return ToolError.InternalError;
+    entries.appendAssumeCapacity(.{
         .id = root._frame_id,
         .url = root.url,
         .title = root.getTitle() catch null,
         .popup = false,
         .current = current_id == root._frame_id,
-    };
-    for (page.page.popups.items, 1..) |popup, i| {
-        entries[i] = .{
-            .id = popup._frame_id,
+    });
+    for (owner.popups.items) |popup_id| {
+        // closed
+        const popup = session.findFrameByFrameId(popup_id) orelse continue;
+        entries.appendAssumeCapacity(.{
+            .id = popup_id,
             .url = popup.url,
             .title = popup.getTitle() catch null,
             .popup = true,
-            .current = current_id == popup._frame_id,
-        };
+            .current = current_id == popup_id,
+        });
     }
-    return .{ .text = try renderJson(arena, entries, .{}) };
+    return .{ .text = try renderJson(arena, entries.items, .{}) };
 }
 
 fn execGetCookies(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.json.Value, format: enum { text, json }) ToolError![]const u8 {
@@ -3680,7 +3775,7 @@ test "tools: navStatus names the status, or says it has none" {
     try std.testing.expectEqualStrings("9999", navStatus(aa, frame));
 }
 
-test "execGetEnv reads LP_* values" {
+test "execGetEnv says an LP_* var is set without its value" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -3695,7 +3790,7 @@ test "execGetEnv reads LP_* values" {
     const arguments: std.json.Value = .{ .object = obj };
 
     const r = try execGetEnv(aa, arguments);
-    try std.testing.expectEqualStrings(var_value, r);
+    try std.testing.expectEqualStrings("Set.", r);
 }
 
 test "execGetEnv hides non-LP_ values even when set" {
@@ -3713,11 +3808,7 @@ test "execGetEnv hides non-LP_ values even when set" {
     const arguments: std.json.Value = .{ .object = obj };
 
     const r = try execGetEnv(aa, arguments);
-    try std.testing.expect(std.mem.find(u8, r, var_value) == null);
-    try std.testing.expectEqualStrings(
-        "Environment variable '" ++ var_name ++ "' is not set",
-        r,
-    );
+    try std.testing.expectEqualStrings("Not set. Only LP_* variables are visible.", r);
 }
 
 test "formatLpEnvNames renders names without values" {
@@ -4043,7 +4134,7 @@ test "popups: only an explicit follow outranks the script Runtime's tool frame o
         \\{"script":"return window.open('about:blank', 'w') != null;"}
     , .{}), .{ .source = .user });
     const root = page.frame().?;
-    const popup = root.page.popups.items[0];
+    const popup = session.findFrameByFrameId(root.page.popups.items[0]).?;
 
     // The Runtime binds every call to the handle's frame. A window a click
     // opened must not move the handle; an explicit follow on the same page
@@ -4097,7 +4188,7 @@ test "watchPopups: watches the page while a popup is followed" {
     , .{}), .{ .source = .user });
     const popups = &page.frame().?.page.popups;
     try testing.expectEqual(1, popups.items.len);
-    session.followPopup(.{ .frame_id = popups.items[0]._frame_id, .explicit = false });
+    session.followPopup(.{ .frame_id = popups.items[0], .explicit = false });
     defer session._followed_popup = null;
 
     // Keyed on the followed popup's id, the wait would find no page and
@@ -4132,6 +4223,8 @@ test "extract: no_data when every match holds nothing" {
         .{ "{\"schema\":\"{\\\"btn\\\":\\\"#btn\\\"}\"}", false },
         .{ "{\"schema\":\"{\\\"rows\\\":[\\\"li.nothing-here\\\"],\\\"btn\\\":\\\"#btn\\\"}\"}", false },
         .{ "{\"schema\":\"{\\\"rows\\\":[\\\"li.nothing-here\\\"]}\"}", true },
+        .{ "{\"schema\":{\"btn\":\"#btn\"}}", false },
+        .{ "{\"schema\":{\"rows\":[\"li.nothing-here\"]}}", true },
     }) |case| {
         const json, const no_data = case;
         const args = try std.json.parseFromSliceLeaky(std.json.Value, aa, json, .{});

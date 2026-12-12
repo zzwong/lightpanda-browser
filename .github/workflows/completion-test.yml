@@ -4,19 +4,9 @@ env:
   LIGHTPANDA_DISABLE_TELEMETRY: true
 
 # The generated script comes from the CLI tables, so only run when they,
-# the generator or the harness change.
+# the generator or the harness change. No push trigger: the PR run already
+# tests the change merged into main.
 on:
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/completion-test.yml"
-      - "src/completion.zig"
-      - "src/cli.zig"
-      - "src/Config.zig"
-      - "src/help.zon"
-      - "tests/completion-bash.sh"
-      - "Makefile"
-
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -37,7 +27,7 @@ jobs:
   bash-completion-linux:
     name: Bash completion (modern Bash)
 
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     timeout-minutes: 25
 
     if: github.event.pull_request.draft == false
@@ -50,12 +40,12 @@ jobs:
       - uses: ./.github/actions/install
 
       - name: Test Bash completion
-        run: make test-completion-bash COMPLETION_BASH=/bin/bash ZIGFLAGS=-Dprebuilt_v8_path=v8/libc_v8.a
+        run: make test-completion-bash COMPLETION_BASH=/bin/bash ZIGFLAGS="-Ddev_fast -Dprebuilt_v8_path=v8/libc_v8.so"
 
   bash-completion-macos:
     name: Bash completion (Bash 3.2)
 
-    runs-on: macos-15
+    runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
 
     if: github.event.pull_request.draft == false

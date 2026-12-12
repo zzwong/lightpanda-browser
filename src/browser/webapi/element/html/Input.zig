@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../../js/js.zig");
 const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
+const text_measure = @import("../../../text_measure.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
@@ -141,6 +142,43 @@ pub fn asNode(self: *Input) *Node {
 
 pub fn getType(self: *const Input) []const u8 {
     return self._input_type.toString();
+}
+
+/// A text field's content box without a CSS size
+pub fn naturalSize(self: *const Input, comptime axis: Element.Axis, font_size: f64) ?f64 {
+    return switch (self._input_type) {
+        .text, .password, .email, .url, .tel, .search, .number => switch (axis) {
+            .width => text_measure.width("0", font_size) * @as(f64, @floatFromInt(self.size())) + font_size * 1.25,
+            .height => font_size * text_measure.LINE_HEIGHT,
+        },
+        else => null,
+    };
+}
+
+/// A widget's box without a CSS size
+pub fn widgetSize(self: *const Input, comptime axis: Element.Axis) ?f64 {
+    return switch (self._input_type) {
+        .checkbox, .radio => 13,
+        .range => switch (axis) {
+            .width => 129,
+            .height => 16,
+        },
+        .color => switch (axis) {
+            .width => 50,
+            .height => 27,
+        },
+        else => null,
+    };
+}
+
+// As the size IDL attribute reflects it: positive, else 20.
+fn size(self: *const Input) u32 {
+    const value = self.asConstElement().getAttributeSafe(comptime .wrap("size")) orelse return 20;
+    const parsed = reflection.parseInteger(value) orelse return 20;
+    if (parsed <= 0 or parsed > std.math.maxInt(u32)) {
+        return 20;
+    }
+    return @intCast(parsed);
 }
 
 fn setType(self: *Input, typ: []const u8, frame: *Frame) !void {
@@ -289,14 +327,14 @@ fn getValidity(self: *Input, frame: *Frame) !*ValidityState {
 }
 
 /// Lazily allocates this input's FileList and registers it with the frame so
-/// the refcounted File objects it holds are released at frame teardown.
+/// the refcounted File objects it holds are released at page teardown.
 fn ensureFileList(self: *Input, frame: *Frame) !*FileList {
     if (self._files) |fl| {
         return fl;
     }
 
     const fl = try frame._factory.create(FileList{});
-    try frame.trackFileList(fl);
+    try frame.page.trackFileList(fl);
     self._files = fl;
     return fl;
 }
@@ -311,7 +349,9 @@ fn getFiles(self: *Input, frame: *Frame) !?*FileList {
 }
 
 /// Simulates the user selecting files: replaces the file list and fires
-/// `input` + `change`. Used by CDP `DOM.setFileInputFiles`.
+/// `input` + `change`. Used by CDP `DOM.setFileInputFiles` and BiDi
+/// `input.setFiles`. Files at refcount 0 are owned by the call, even when it
+/// fails.
 pub fn selectFiles(self: *Input, files: []const *File, frame: *Frame) !void {
     try self.replaceFiles(files, frame);
 
@@ -325,8 +365,17 @@ pub fn selectFiles(self: *Input, files: []const *File, frame: *Frame) !void {
 
 /// The FileList holds a reference on each File (whose backing arena is reference
 /// counted via its Blob proto), so we acquire on the incoming files and release
-/// the outgoing ones; the frame releases whatever remains at teardown.
+/// the outgoing ones; the page releases whatever remains at teardown.
+/// The references are taken first, so on an error a File created at refcount
+/// 0 (see selectFiles) is released rather than leaked.
 fn replaceFiles(self: *Input, files: []const *File, frame: *Frame) !void {
+    for (files) |file| {
+        file._proto.acquireRef();
+    }
+    errdefer for (files) |file| {
+        file._proto.releaseRef(frame.page_group);
+    };
+
     if (self._input_type != .file) {
         return error.InvalidStateError;
     }
@@ -334,12 +383,8 @@ fn replaceFiles(self: *Input, files: []const *File, frame: *Frame) !void {
     const fl = try self.ensureFileList(frame);
     const dupe = try frame.page_arena.dupe(*File, files);
 
-    for (dupe) |file| {
-        file._proto.acquireRef();
-    }
-
     for (fl._files) |old| {
-        old._proto.releaseRef(frame.page);
+        old._proto.releaseRef(frame.page_group);
     }
 
     fl._files = dupe;

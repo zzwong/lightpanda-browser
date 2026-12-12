@@ -72,20 +72,28 @@ pub fn reset(self: *NodeRegistry) void {
     _ = self.node_pool.reset(self.allocator, .{ .retain_with_limit = 1024 });
 }
 
-/// Evict only the nodes owned by `frame`'s page, leaving sibling pages' node
-/// IDs valid. Must run before the page's arena is freed — attribution reads
-/// each node's document.
+/// Evict only the nodes owned by `frame`'s page group, leaving other groups'
+/// node IDs valid. The nodes live as long as the group, so this does nothing
+/// while another Page of the group is open. Must run before the group's arena
+/// is freed — attribution reads each node's document.
 pub fn resetFrame(self: *NodeRegistry, frame: *const Frame) void {
-    if (self.lookup_by_id.count() == 0) return;
-    const page = frame.page;
+    if (self.lookup_by_id.count() == 0) {
+        return;
+    }
+    const group = frame.page_group;
+    if (group.pages.first != group.pages.last) {
+        return;
+    }
+
     var doomed: std.ArrayList(*Node) = .empty;
     defer doomed.deinit(self.allocator);
+
     var it = self.lookup_by_id.valueIterator();
     while (it.next()) |node_ptr| {
         const node = node_ptr.*;
         // The document table is the browser's, so a sibling page's node
         // resolves correctly through this page's frame.
-        if (node.dom.getDocument(frame)._page == page) {
+        if (node.dom.getDocument(frame)._page_group == group) {
             doomed.append(self.allocator, node) catch return;
         }
     }

@@ -366,12 +366,12 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
 
     const context = try context_arena.create(Context);
 
-    // `Anchor` is owned by `Page` and `Context` holds a pointer to it. An
-    // `Anchor` can, and is going to, outlive the `Context`.
+    // `Anchor` is owned by the `PageGroup` and `Context` holds a pointer to
+    // it. An `Anchor` can, and is going to, outlive the `Context`.
     const anchor = try page.arena.create(Anchor);
     anchor.* = .{
         .context = context,
-        .page = page,
+        .page_group = page.group,
         .main = if (params.main_world) |main| main.anchor else anchor,
     };
 
@@ -621,7 +621,8 @@ fn reportRejectedPromise(ctx: *Context, promise: js.Promise, reason: js.Value) v
         return;
     }
 
-    const location = reason.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
+    const thrown: js.Thrown = .{ .value = reason };
+    const location = thrown.errorLocation(ctx.call_arena) catch js.Value.ErrorLocation{};
     log.warn(.page_error, "unhandled rejection", .{
         .reason = reason.toStringSlice() catch "Unknown reason",
         .url = location.url,
@@ -679,6 +680,15 @@ pub fn msToNextTask(self: *Env) ?u64 {
     for (self.contexts.items) |ctx| {
         if (ctx.page.destroying) continue;
         const candidate = ctx.scheduler.msToNext() orelse continue;
+        next_task = @min(candidate, next_task);
+    }
+    return if (next_task == std.math.maxInt(u64)) null else next_task;
+}
+
+pub fn msToNextBlockingTask(self: *Env) ?u64 {
+    var next_task: u64 = std.math.maxInt(u64);
+    for (self.contexts.items) |ctx| {
+        const candidate = ctx.scheduler.msToNextBlocking() orelse continue;
         next_task = @min(candidate, next_task);
     }
     return if (next_task == std.math.maxInt(u64)) null else next_task;
@@ -962,14 +972,15 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
         }
     }
 
+    // V8 only gives the reason with the rejection itself: read it off the promise.
     switch (ctx.global) {
         .frame => |frame| {
-            _ = frame.window.unhandledPromiseRejection(false, promise, rejection.reason(), frame) catch |err| {
+            _ = frame.window.unhandledPromiseRejection(false, promise, promise.result(), frame) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "window" });
             };
         },
         .worker => |wsg| {
-            _ = wsg.unhandledPromiseRejection(false, promise, rejection.reason()) catch |err| {
+            _ = wsg.unhandledPromiseRejection(false, promise, promise.result()) catch |err| {
                 log.debug(.browser, "unhandled rejection handler", .{ .err = err, .target = "worker" });
             };
         },
@@ -980,7 +991,7 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
 // *should* have a TryCatch at every Zig-initiated call, so this is almost
 // certainly from a queueMicrotask callback. report it.
 // If you remove this, V8 will print errors to stdout on its own.
-fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
+fn messageCallback(message: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) void {
     const v8_isolate = v8.v8__Isolate__GetCurrent().?;
     const isolate = js.Isolate{ .handle = v8_isolate };
     const ctx, const v8_context = Context.fromIsolate(isolate) orelse return;
@@ -992,7 +1003,12 @@ fn messageCallback(_: ?*const v8.Message, data: ?*const v8.Value) callconv(.c) v
         .call_arena = ctx.call_arena,
     };
 
-    ctx.global.reportError(.{ .local = &local, .handle = data orelse return }) catch |err| {
+    // `data` is the exception; `message` was captured where it was thrown.
+    const thrown: js.Thrown = .{
+        .value = .{ .local = &local, .handle = data orelse return },
+        .message = message,
+    };
+    ctx.global.reportException(thrown) catch |err| {
         log.debug(.js, "report uncaught exception", .{ .err = err });
     };
 }
@@ -1062,6 +1078,7 @@ const PrivateSymbols = struct {
     children: Private,
     crypto_key_algorithm: Private,
     crypto_key_usages: Private,
+    css_rules: Private,
     document_all: Private,
     document_anchors: Private,
     document_applets: Private,

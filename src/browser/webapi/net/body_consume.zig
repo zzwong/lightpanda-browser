@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Blob = @import("../Blob.zig");
 const ReadableStream = @import("../streams/ReadableStream.zig");
 const ReadableStreamDefaultReader = @import("../streams/ReadableStreamDefaultReader.zig");
@@ -40,7 +40,14 @@ pub fn package(kind: Package, body: []const u8, content_type: ?[]const u8, resol
         .text => resolver.resolve("text", body_init.stripUtf8Bom(body)),
         .json => {
             const local = exec.js.local.?;
+            // JSON.parse's SyntaxError rejects the promise rather than escaping json()
+            var try_catch: js.TryCatch = undefined;
+            try_catch.init(local);
+            defer try_catch.deinit();
             const value = local.parseJSON(body_init.stripUtf8Bom(body)) catch {
+                if (try_catch.exceptionValue()) |exception| {
+                    return resolver.reject("json", exception);
+                }
                 return resolver.rejectError("json", .{ .syntax_error = "failed to parse" });
             };
             resolver.resolve("json", value);
@@ -67,6 +74,11 @@ pub const StreamConsumer = struct {
     body: std.ArrayList(u8),
     reader: *ReadableStreamDefaultReader,
     resolver: js.PromiseResolver.Global,
+    steps: ReadableStreamDefaultReader.ReadSteps = .{
+        .chunk = onChunk,
+        .close = onClose,
+        .@"error" = onError,
+    },
     node: std.DoublyLinkedList.Node = .{},
 
     pub fn start(stream: *ReadableStream, kind: Package, content_type: ?[]const u8, exec: *const Execution) !js.Promise {
@@ -89,16 +101,23 @@ pub const StreamConsumer = struct {
             .reader = reader,
             .resolver = try resolver.persist(),
         };
-        exec.page._body_reads.append(&self.node);
+        exec.page.group._body_reads.append(&self.node);
 
-        self.pump(exec);
+        // The body settles a microtask later at the earliest. Allows the caller
+        // to attach its handlers first.
+        exec.js.queueMicrotaskFunc(local.newCallback(firstPump, self));
         return resolver.promise();
+    }
+
+    fn firstPump(self: *StreamConsumer) void {
+        const exec = self.execution.get() orelse return;
+        self.pump(exec);
     }
 
     // Releases the reads still pending when their page goes away. Their JS is
     // gone by then, so only the memory is left to free.
-    pub fn releasePending(page: *Page) void {
-        while (page._body_reads.popFirst()) |node| {
+    pub fn releasePending(group: *PageGroup) void {
+        while (group._body_reads.popFirst()) |node| {
             const self: *StreamConsumer = @fieldParentPtr("node", node);
             self.arena.release();
         }
@@ -110,8 +129,9 @@ pub const StreamConsumer = struct {
         self.pumpChunks(exec) catch |err| self.fail(exec, err);
     }
 
-    // Takes the chunks already queued as they are. A read promise is only
-    // needed for one still to come, or to see the end.
+    // Takes the chunks already queued as they are, then reads the next one
+    // (or the end) through `steps`, which can run, and release this state,
+    // before readSteps returns.
     fn pumpChunks(self: *StreamConsumer, exec: *const Execution) !void {
         while (true) {
             // one scope per chunk, so a long queue doesn't pile up handles
@@ -122,32 +142,29 @@ pub const StreamConsumer = struct {
             const chunk = self.reader.takeQueued(&ls.local) orelse break;
             try self.append(chunk);
         }
-
-        const local = exec.js.local.?;
-        const read = try self.reader.read(exec);
-        const then_fn = local.newCallback(onRead, self);
-        const catch_fn = local.newCallback(onReadRejected, self);
-        _ = try read.thenAndCatch(then_fn, catch_fn);
+        try self.reader.readSteps(&self.steps, exec.js.local.?);
     }
 
     // The realm that read the body can go away first, with its frame. The read
     // then stays pending, and its memory goes with the page.
-    fn onRead(self: *StreamConsumer, result: js.Value) void {
+    fn onChunk(steps: *ReadableStreamDefaultReader.ReadSteps, chunk: js.Value) void {
+        const self: *StreamConsumer = @fieldParentPtr("steps", steps);
         const exec = self.execution.get() orelse return;
-        const done = self.readResult(result, exec) catch |err| return self.fail(exec, err);
-        if (done) {
-            self.complete(exec);
-        }
+        self.append(chunk) catch |err| return self.fail(exec, err);
+        self.pump(exec);
     }
 
-    fn readResult(self: *StreamConsumer, result: js.Value, exec: *const Execution) !bool {
-        const obj = result.toObject();
-        if ((try obj.get("done")).toBool()) {
-            return true;
-        }
-        try self.append(try obj.get("value"));
-        try self.pumpChunks(exec);
-        return false;
+    fn onClose(steps: *ReadableStreamDefaultReader.ReadSteps) void {
+        const self: *StreamConsumer = @fieldParentPtr("steps", steps);
+        const exec = self.execution.get() orelse return;
+        self.complete(exec);
+    }
+
+    fn onError(steps: *ReadableStreamDefaultReader.ReadSteps, reason: js.Value) void {
+        const self: *StreamConsumer = @fieldParentPtr("steps", steps);
+        if (self.execution.js() == null) return;
+        reason.local.toLocal(self.resolver).reject("stream body", reason);
+        self.release();
     }
 
     fn append(self: *StreamConsumer, chunk: js.Value) !void {
@@ -167,12 +184,6 @@ pub const StreamConsumer = struct {
         self.release();
     }
 
-    fn onReadRejected(self: *StreamConsumer, reason: js.Value) void {
-        if (self.execution.js() == null) return;
-        reason.local.toLocal(self.resolver).reject("stream body", reason);
-        self.release();
-    }
-
     fn fail(self: *StreamConsumer, exec: *const Execution, err: anyerror) void {
         const message = switch (err) {
             error.NotUint8Array => "Body chunk is not a Uint8Array",
@@ -184,7 +195,7 @@ pub const StreamConsumer = struct {
 
     fn release(self: *StreamConsumer) void {
         self.resolver.release();
-        self.execution.page()._body_reads.remove(&self.node);
+        self.execution.pageGroup()._body_reads.remove(&self.node);
         self.arena.release();
     }
 };

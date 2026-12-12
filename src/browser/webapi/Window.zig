@@ -23,7 +23,7 @@ const Notification = @import("../../Notification.zig");
 
 const js = @import("../js/js.zig");
 const URL = @import("../URL.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 
 const Console = @import("Console.zig");
@@ -111,18 +111,18 @@ _cross_origin_wrapper: CrossOriginWindow,
 // we're still alive. Only valid if `!_opener.?._closed`.
 _opener: ?*Window = null,
 
-// True after window.close. The Frame itself stays alive (parked in
-// page.closed_frames until Page.deinit) so cached references to this Window
-// don't dangle, but the popup is neutered: dropped from page.popups, its
-// transfers aborted, scheduler reset, and unreachable for events / name lookup.
+// True after window.close. The popup's Page stays alive (parked in its group
+// until the group goes) so cached references to this Window don't dangle, but
+// it is neutered: its transfers aborted, scheduler reset, and unreachable for
+// events / name lookup.
 _closed: bool = false,
 
-// Popup name (owned by page.arena)
+// Browsing context name (owned by the group's arena)
 _name: []const u8 = "",
 
-pub fn deinit(self: *Window, page: *Page) void {
-    self._document.deinit(page);
-    self._location.releaseRef(page);
+pub fn deinit(self: *Window, group: *PageGroup) void {
+    self._document.deinit(group);
+    self._location.releaseRef(group);
 }
 
 pub fn asEventTarget(self: *Window) *EventTarget {
@@ -184,7 +184,9 @@ fn getParent(self: *Window, frame: *Frame) ?Access {
     if (target.parent) |p| {
         return Access.init(frame.window, p.window);
     }
-    return .{ .window = self };
+    // A top-level window is its own parent. Seen from another origin it is
+    // the same cross-origin view as `top`, not the window itself.
+    return Access.init(frame.window, self);
 }
 
 pub fn getDocument(self: *Window) *Document {
@@ -512,7 +514,19 @@ fn cancelIdleCallback(self: *Window, id: u32) void {
     self._timers.clear(id);
 }
 
+// JS's reportError(e), and any exception without a throw site to read: the
+// location comes from the value (see js.Thrown.errorLocation).
 pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
+    return self.reportException(.{ .value = err }, frame);
+}
+
+// HTML's "report an exception".
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
+// When muted, the page only sees "Script error.", with no location or error
+// object. Our log and the CDP notification still get the real details.
+pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
+    const err = thrown.value;
+
     // Per spec's "in error reporting mode": an exception thrown while an
     // error is being reported (e.g. by an "error" listener) is not reported
     // again, which would otherwise recurse without bound.
@@ -527,15 +541,17 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     frame.js.call_depth = call_depth + 1;
     defer frame.js.call_depth = call_depth;
 
-    frame.page.recordJsError(error.JsException);
-    frame.page.status.noteException(err.toStringSlice() catch "");
+    const message = err.toStringSlice() catch "Unknown error";
 
-    const location = err.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
+    frame.page.recordJsError(error.JsException);
+    frame.page.status.noteException(message);
+
+    const location = thrown.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
 
     const target = self.asEventTarget();
     if (!frame._event_manager.hasDirectListeners(target, "error")) {
         log.warn(.page_error, "uncaught exception", .{
-            .message = err.toStringSlice() catch "Unknown error",
+            .message = message,
             .url = location.url,
             .line = location.line,
             .column = location.column,
@@ -547,9 +563,17 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     self._reporting_error = true;
     defer self._reporting_error = false;
 
-    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), .{
+    const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), if (location.muted) .{
+        .@"error" = null,
+        .message = "Script error.",
+        .filename = "",
+        .lineno = 0,
+        .colno = 0,
+        .bubbles = false,
+        .cancelable = true,
+    } else .{
         .@"error" = try err.persist(),
-        .message = err.toStringSlice() catch "Unknown error",
+        .message = message,
         .filename = location.url,
         .lineno = location.line,
         .colno = location.column,
@@ -559,7 +583,7 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
 
     const event = error_event.asEvent();
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     // window.onerror is called with the event's fields (see Listener.run).
     try frame._event_manager.dispatchDirect(target, event, .{
@@ -568,11 +592,12 @@ pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
     });
 
     if (!event._prevent_default) {
+        // From err and location, not error_event, which may be muted.
         log.warn(.page_error, "uncaught exception", .{
-            .message = error_event._message,
-            .url = error_event._filename,
-            .line = error_event._line_number,
-            .column = error_event._column_number,
+            .message = message,
+            .url = location.url,
+            .line = location.line,
+            .column = location.column,
         });
         notifyExceptionThrown(err, location, .exception, frame);
     }
@@ -601,7 +626,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
     // common probes
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
-    const gop = try page.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
+    const gop = try page.group.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
     if (!gop.found_existing) {
         if (pseudo == .other) {
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });
@@ -612,7 +637,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
 }
 
 // window.open(url?, target?, features?) — v1 scope:
-//   * Always creates a new popup Frame on the Page (sibling to the root).
+//   * Opens a new Page, in our group unless it's noopener.
 //   * Honors `noopener` / `noreferrer` tokens in `features` (opener=null,
 //     return value=null). Geometry (width, height, ...) ignored.
 //   * `target` values `_self` / `_parent` / `_top` navigate the current frame.
@@ -656,13 +681,12 @@ pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?
         return Access.init(frame.window, nav_target.window);
     }
 
-    const page = frame.page;
-
-    // Name-based reuse: if a popup with this name already exists, reuse it.
+    // Name-based reuse: if a window of our group has this name, reuse it.
     // `_blank` is reserved and never reuses.
     const is_named = target.len > 0 and !std.ascii.eqlIgnoreCase(target, "_blank");
     if (is_named) {
-        if (page.findPopupByName(target)) |existing| {
+        if (frame.page_group.findWindowByName(target)) |existing_page| {
+            const existing = &existing_page.frame;
             if (raw_url.len > 0) {
                 try frame.scheduleNavigation(raw_url, .{
                     .reason = .script,
@@ -676,7 +700,6 @@ pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?
         }
     }
 
-    // Spawn a new popup Frame as a sibling of the root.
     const popup = try frame.openPopup(.{
         .url = raw_url,
         .name = target,
@@ -694,10 +717,10 @@ pub fn close(self: *Window) void {
         return;
     }
 
-    // Per spec, close() is only honored on script-opened windows. That
-    // maps exactly to membership in page.popups.
+    // Per spec, close() is only honored on script-opened windows.
     const frame = self._frame.get() orelse return;
-    if (std.mem.findScalar(*Frame, frame.page.popups.items, frame) == null) {
+    const page = frame.page;
+    if (frame != &page.frame or !page.script_opened) {
         return;
     }
 
@@ -705,8 +728,8 @@ pub fn close(self: *Window) void {
     // (window.open(...) returns the window). It would be nice to be able to
     // free this now (just like it would be nice to be more pro-active about
     // freeing workers), but, for now, we don't have the infrastructure to do
-    // this safely so doing it on page tear down is our only option.
-    frame.discard() catch @panic("OOM");
+    // this safely so the Page's group tears it down.
+    frame._session.closePopup(page) catch @panic("OOM");
 }
 
 pub fn focus(_: *Window) void {}
@@ -1060,7 +1083,7 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
     }, frame.page)).asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(frame.page);
+    defer event.releaseRef(frame.page_group);
 
     try frame._event_manager.dispatchDirect(target, event, .{ .context = "window.unhandledrejection" });
     return event._prevent_default;

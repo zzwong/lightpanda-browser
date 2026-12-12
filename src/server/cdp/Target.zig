@@ -41,13 +41,15 @@ const Frame = @import("../../browser/Frame.zig");
 const Session = @import("../../browser/Session.zig");
 const html5ever = @import("../../browser/parser/html5ever.zig");
 
+const Link = @import("../Link.zig");
+
 const fetch = @import("domains/fetch.zig");
 const network_domain = @import("domains/network.zig");
 
 const js = lp.js;
 const log = lp.log;
-const Allocator = std.mem.Allocator;
 const BrowserContext = CDP.BrowserContext;
+const AttachedSession = BrowserContext.AttachedSession;
 const IsolatedWorld = CDP.IsolatedWorld;
 const InterceptState = fetch.InterceptState;
 
@@ -130,6 +132,10 @@ arena: std.heap.ArenaAllocator,
 
 // Valid for 1 page navigation (what CDP calls a "renderer").
 frame_arena: std.heap.ArenaAllocator,
+
+// Set by close(): closeTarget frees it once close returns, so the page's
+// frame_remove mustn't (see BrowserContext.onFrameRemove).
+closing: bool = false,
 
 // A cancelled text-less keyDown drops the char message that follows it
 // (chromedp's keyDown/char/keyUp split), as Chrome does.
@@ -263,6 +269,7 @@ fn deinitIsolatedWorlds(self: *Target) void {
 pub fn close(self: *Target) !void {
     const cdp = self.cdp;
     const bc = self.bc;
+    self.closing = true;
     defer {
         bc.detachTargetSessions(self);
         if (self.pageHandle()) |handle| {
@@ -276,7 +283,9 @@ pub fn close(self: *Target) !void {
             if (session.target != self) {
                 continue;
             }
-            self.fetchDisableForSession(session.id);
+            // Unlike a detach, closing the page doesn't release what Fetch
+            // holds: like Chrome, the page's requests are cancelled with it.
+            self.fetchDisable();
             try cdp.sendEvent("Inspector.detached", .{
                 .reason = "Render process gone.",
             }, .{ .session_id = session.id });
@@ -284,7 +293,7 @@ pub fn close(self: *Target) !void {
                 .targetId = target_id,
                 .sessionId = session.id,
                 .reason = "Render process gone.",
-            }, .{ .session_id = session.parent_id });
+            }, .{ .session_id = session.parent_id, .link = session.link });
         }
         try cdp.sendEvent("Target.targetDestroyed", .{ .targetId = target_id }, .{});
     }
@@ -294,12 +303,12 @@ pub fn pageHandle(self: *const Target) ?Session.PageHandle {
     return .{ .session = self.session, .frame_id = self.frame_id orelse return null };
 }
 
-// True if `frame_id` is a frame of this target's page (popups included).
+// True if `frame_id` is a frame of this target's page.
 pub fn ownsFrame(self: *const Target, frame_id: u32) bool {
     return self.frame_id == frame_id or self.findFrame(frame_id) != null;
 }
 
-// The frame `frame_id` of this target's page (popups included). null for a
+// The frame `frame_id` of this target's page. null for a
 // frame of another target's page: its state (node registry, isolated worlds)
 // is cleaned up with that page, not this one.
 pub fn findFrame(self: *const Target, frame_id: u32) ?*Frame {
@@ -439,7 +448,10 @@ pub fn axnodeWriter(self: *Target, temp_arena: *lp.Arena, root: *const NodeRegis
     return .init(frame, root, &self.node_registry, temp_arena, opts);
 }
 
-pub fn networkEnable(self: *Target, limits: network_domain.BufferLimits) !void {
+// Network is per session, as in Chrome: its events go to each session that
+// enabled it. The target listens while any of its sessions has it on, and
+// keeps one body capture for them all.
+pub fn networkEnable(self: *Target, attached: *AttachedSession, limits: network_domain.BufferLimits) !void {
     const previous = self.network_limits;
     self.network_limits = limits;
     if (limits.resource < previous.resource) {
@@ -462,9 +474,14 @@ pub fn networkEnable(self: *Target, limits: network_domain.BufferLimits) !void {
     try notification.register(.http_response_data, self, onHttpResponseData);
     try notification.register(.http_response_header_done, self, onHttpResponseHeadersDone);
     try notification.register(.http_request_served_from_cache, self, onHttpRequestServedFromCache);
+    attached.domains.insert(.network);
 }
 
-pub fn networkDisable(self: *Target) void {
+pub fn networkDisable(self: *Target, attached: *AttachedSession) void {
+    attached.domains.remove(.network);
+    if (self.enabled(.network)) {
+        return;
+    }
     const notification = self.bc.notification;
     notification.unregister(.http_request_fail, self);
     notification.unregister(.http_request_start, self);
@@ -473,6 +490,50 @@ pub fn networkDisable(self: *Target) void {
     notification.unregister(.http_response_header_done, self);
     notification.unregister(.http_request_served_from_cache, self);
     self.clearCapturedResponses();
+}
+
+// The sessions on this target that enabled `domain`, in attach order.
+pub fn sessionsWith(self: *const Target, domain: AttachedSession.Domain) SessionIterator {
+    return .{ .target = self, .domain = domain };
+}
+
+pub const SessionIterator = struct {
+    target: *const Target,
+    domain: AttachedSession.Domain,
+    index: usize = 0,
+
+    pub fn next(self: *SessionIterator) ?*AttachedSession {
+        const attached_sessions = self.target.bc.attached_sessions.values();
+        while (self.index < attached_sessions.len) {
+            const attached = attached_sessions[self.index];
+            self.index += 1;
+            if (attached.target == self.target and attached.domains.contains(self.domain)) {
+                return attached;
+            }
+        }
+        return null;
+    }
+};
+
+pub fn enabled(self: *const Target, domain: AttachedSession.Domain) bool {
+    var it = self.sessionsWith(domain);
+    return it.next() != null;
+}
+
+// Sends the event to each session on this target that enabled `domain`.
+pub fn emit(self: *Target, domain: AttachedSession.Domain, method: []const u8, params: anytype) void {
+    var it = self.sessionsWith(domain);
+    while (it.next()) |attached| {
+        self.emitTo(attached, method, params);
+    }
+}
+
+// A session's connection can be a guest's that is going away: failing to
+// reach it mustn't stop the event from reaching the other sessions.
+pub fn emitTo(self: *Target, attached: *const AttachedSession, method: []const u8, params: anytype) void {
+    self.cdp.sendEvent(method, params, .{ .session_id = attached.id }) catch |err| {
+        log.debug(.cdp, "session event", .{ .err = err, .method = method, .session_id = attached.id });
+    };
 }
 
 pub fn clearCapturedResponses(self: *Target) void {
@@ -526,6 +587,7 @@ pub fn fetchDisableForSession(self: *Target, session_id: []const u8) void {
     const active_session_id = self.fetch_session_id orelse return;
     if (std.mem.eql(u8, active_session_id, session_id)) {
         self.fetchDisable();
+        fetch.releaseIntercepts(self);
     }
 }
 
@@ -564,23 +626,23 @@ pub fn consoleDisable(self: *Target) void {
 
 // The Log domain is enabled per session, so the session is the receiver:
 // the target itself already listens to these events for Network.
-pub fn logEnable(self: *Target, attached: *BrowserContext.AttachedSession) !void {
+pub fn logEnable(self: *Target, attached: *AttachedSession) !void {
     const notification = self.bc.notification;
     try notification.register(.http_response_header_done, attached, onLogResponseHeaderDone);
     errdefer notification.unregister(.http_response_header_done, attached);
     try notification.register(.http_request_fail, attached, onLogRequestFail);
-    attached.log_enabled = true;
+    attached.domains.insert(.log);
 }
 
-pub fn logDisable(self: *Target, attached: *BrowserContext.AttachedSession) void {
+pub fn logDisable(self: *Target, attached: *AttachedSession) void {
     const notification = self.bc.notification;
     notification.unregister(.http_response_header_done, attached);
     notification.unregister(.http_request_fail, attached);
-    attached.log_enabled = false;
+    attached.domains.remove(.log);
 }
 
 fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHeaderDone) !void {
-    const attached: *BrowserContext.AttachedSession = @ptrCast(@alignCast(ctx));
+    const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
     const self = attached.target;
     if (!self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
@@ -589,7 +651,7 @@ fn onLogResponseHeaderDone(ctx: *anyopaque, msg: *const Notification.ResponseHea
 }
 
 fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void {
-    const attached: *BrowserContext.AttachedSession = @ptrCast(@alignCast(ctx));
+    const attached: *AttachedSession = @ptrCast(@alignCast(ctx));
     const self = attached.target;
     if (!self.ownsTransfer(msg.transfer)) return;
     const arena = self.bc.acquireNotificationArena();
@@ -597,13 +659,21 @@ fn onLogRequestFail(ctx: *anyopaque, msg: *const Notification.RequestFail) !void
     return @import("domains/log.zig").httpRequestFail(arena, self, attached.id, msg);
 }
 
-pub fn runtimeEnable(self: *Target) !void {
+// V8 keeps each session's Runtime.enable. The console calls and uncaught
+// exceptions Lightpanda reports itself go to each session that enabled
+// Runtime. The target listens for them while any of its sessions has it on.
+pub fn runtimeEnable(self: *Target, attached: *AttachedSession) !void {
     const notification = self.bc.notification;
     try notification.register(.runtime_console_message, self, onRuntimeConsoleMessage);
     try notification.register(.exception_thrown, self, onExceptionThrown);
+    attached.domains.insert(.runtime);
 }
 
-pub fn runtimeDisable(self: *Target) void {
+pub fn runtimeDisable(self: *Target, attached: *AttachedSession) void {
+    attached.domains.remove(.runtime);
+    if (self.enabled(.runtime)) {
+        return;
+    }
     const notification = self.bc.notification;
     notification.unregister(.runtime_console_message, self);
     notification.unregister(.exception_thrown, self);
@@ -621,10 +691,10 @@ pub fn webmcpDisable(self: *Target) void {
     notification.unregister(.model_context_tool_removed, self);
 }
 
-/// The first session attached to the target.
-pub fn attachPrimarySession(self: *Target, session_id: []const u8) !*BrowserContext.AttachedSession {
+/// The first session attached to the target, `link`'s.
+pub fn attachPrimarySession(self: *Target, session_id: []const u8, link: *Link) !*AttachedSession {
     lp.assert(self.session_id == null, "CDP.Target.attachPrimarySession already attached", .{});
-    const attached = try self.bc.attachSession(self, session_id, null);
+    const attached = try self.bc.attachSession(self, session_id, null, link);
     self.session_id = attached.id;
     return attached;
 }

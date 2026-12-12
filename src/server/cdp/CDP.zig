@@ -26,7 +26,6 @@ const Notification = @import("../../Notification.zig");
 const sys_net = @import("../../sys/net.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
 
-const Page = @import("../../browser/Page.zig");
 const Frame = @import("../../browser/Frame.zig");
 const Browser = @import("../../browser/Browser.zig");
 const Session = @import("../../browser/Session.zig");
@@ -59,9 +58,15 @@ pub const InvocationIdGen = Incrementing(u32, "INV");
 const CDP = @This();
 
 app: *App,
-link: Link,
 browser: Browser,
 allocator: Allocator,
+
+// Needed by `--experimental-features sharedbrowser`. The connection that
+// started the browser
+link: Link,
+// Needed by `--experimental-features sharedbrowser`. Connections which joined
+// the existing browser
+guests: std.ArrayList(*Link) = .empty,
 
 // when true, any target creation must be attached.
 target_auto_attach: bool = false,
@@ -78,17 +83,21 @@ session_id_gen: SessionIdGen = .{},
 browser_session_id_gen: BrowserSessionIdGen = .{},
 browser_context_id_gen: BrowserContextIdGen = .{},
 
-// Session from Target.attachToBrowserTarget. Distinct from the page
-// session (BrowserContext.session_id) as it targets the browser itself and
-// outlives any browser context.
-browser_session_id: ?[]const u8 = null,
+// Sessions from Target.attachToBrowserTarget, one per call. Distinct from
+// the page sessions (BrowserContext.attached_sessions) as they target the
+// browser itself and outlive any browser context.
+browser_sessions: std.StringArrayHashMapUnmanaged(void) = .empty,
 
-browser_context: ?*BrowserContext,
+// Owns the browser session ids until the connection closes: page sessions
+// attached through a browser session, and the download events it asked for,
+// keep its id after it detaches.
+browser_session_arena: std.heap.ArenaAllocator,
+
 browser_contexts: std.ArrayList(*BrowserContext) = .empty,
 timezone_override_context: ?*BrowserContext = null,
 retired_contexts: std.ArrayList(*BrowserContext) = .empty,
 next_group_id: js.Inspector.GroupId = 1,
-tick_depth: usize = 0,
+// A command can pump the event loop and dispatch more commands while waiting.
 dispatch_depth: usize = 0,
 // Permission commands can precede the first context. Transfer this store to
 // its Session without creating a context as a side effect of granting access.
@@ -96,16 +105,9 @@ pending_permissions: PermissionOverrides = .{},
 pending_geolocation_override: ?Geolocation.Override = null,
 disable_set_cache_disabled: bool = false,
 
-// Re-used arena for processing a message. Works because we strictly process
-// one message at a time.
-message_arena: std.heap.ArenaAllocator,
-
 // Retained until the outermost notification handler returns.
 notification_arena: std.heap.ArenaAllocator,
 notification_depth: u32 = 0,
-
-// Valid for the entire lifetime of the BrowserContext. Should minimize
-// (or altogether eliminate) our use of this.
 
 // Files handed out as IO stream handles (Page.printToPDF ReturnAsStream).
 streams: @import("domains/io.zig").Streams,
@@ -122,9 +124,8 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
             .link = undefined,
             .browser = undefined,
             .allocator = allocator,
-            .browser_context = null,
-            .message_arena = std.heap.ArenaAllocator.init(allocator),
             .notification_arena = std.heap.ArenaAllocator.init(allocator),
+            .browser_session_arena = std.heap.ArenaAllocator.init(allocator),
             .streams = .{ .allocator = allocator },
         };
     }
@@ -137,67 +138,110 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
 }
 
 pub fn deinit(self: *CDP) void {
-    while (self.browser_context) |bc| self.disposeContext(bc);
+    while (self.defaultContext()) |bc| self.disposeContext(bc);
     self.reapContexts();
     self.browser_contexts.deinit(self.allocator);
     self.retired_contexts.deinit(self.allocator);
     self.pending_permissions.deinit(self.allocator);
+    for (self.guests.items) |guest| {
+        guest.send(&WS.CLOSE_GOING_AWAY) catch {};
+        guest.destroy();
+    }
+
+    // don't deinit, linkFor can still run while the browser is torn down.
+    self.guests.clearAndFree(self.allocator);
     self.browser.deinit();
-    self.message_arena.deinit();
     self.notification_arena.deinit();
+    self.browser_sessions.deinit(self.allocator);
+    self.browser_session_arena.deinit();
     self.streams.deinit();
     self.link.deinit();
 }
-// Called by the Server run loop when readable bytes arrive on the CDP
-// socket. Feeds them through the WS framer and pushes each parsed frame
-// into the worker's inbox. Returns false if a close frame was seen (or a
-// fatal frame error) so the loop drops the link from its poll set.
-//
-// Called in the Worker to dispatch a single CDP message bubbled up by
-// HttpClient.drainInbox. The Server run loop already parsed the JSON
-// when it pushed the message to the inbox, so we skip straight to
-// dispatchParsed without re-parsing. `c.raw` and `c.arena` outlive
-// this call (they're owned by the inbox Message which drainInbox
-// frees right after we return), so `c.input`'s string slices stay
-// valid for the duration of dispatch.
-pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
-    // Once a terminate is pending, don't dispatch
-    if (self.browser.env.terminatePending()) {
-        return;
-    }
 
-    if (self.dispatch_depth > 0) {
-        var nested: std.heap.ArenaAllocator = .init(self.allocator);
-        defer nested.deinit();
-        return self.dispatchParsed(nested.allocator(), .{ .cdp = self }, c.raw, c.input, null);
-    }
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatchParsed(arena.allocator(), .{ .cdp = self }, c.raw, c.input, null);
+// Each inbox message owns its arena until dispatch returns, including
+// commands received while another command waits for a page.
+pub fn onMessage(self: *CDP, message: *Inbox.Message) anyerror!void {
+    if (self.browser.env.terminatePending()) return;
+    const c = &message.payload.cdp;
+    return self.dispatchParsed(message.arena.allocator(), .{ .link = c.link }, c.link, c.raw, c.input, null);
 }
 
-// Parse + dispatch a raw JSON CDP message. Used by tests (which
-// don't go through the Network thread / inbox pipeline) and by any
-// caller that has bytes rather than a pre-parsed InputMessage.
 pub fn processMessage(self: *CDP, msg: []const u8) !void {
-    if (self.dispatch_depth > 0) {
-        var nested: std.heap.ArenaAllocator = .init(self.allocator);
-        defer nested.deinit();
-        return self.dispatch(nested.allocator(), .{ .cdp = self }, msg, null);
+    var arena: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena.deinit();
+    return self.dispatch(arena.allocator(), .{ .link = &self.link }, &self.link, msg, null);
+}
+
+// The worker adopts a connection that joined its browser.
+pub fn addGuest(self: *CDP, guest: *Link) void {
+    self.guests.append(self.allocator, guest) catch |err| switch (err) {
+        error.OutOfMemory => @panic("OOM"),
+    };
+    log.info(.cdp, "guest joined", .{ .guests = self.guests.items.len });
+}
+
+// A guest's connection is gone and the loop stopped reading it. `err` is why
+// the loop dropped it, null when the peer left.
+pub fn removeGuest(self: *CDP, guest: *Link, err: ?anyerror) void {
+    for (self.browser_contexts.items) |bc| {
+        var i: usize = 0;
+        while (i < bc.attached_sessions.count()) {
+            const attached = bc.attached_sessions.values()[i];
+            if (attached.link != guest) {
+                i += 1;
+                continue;
+            }
+            const target = attached.target;
+            // target.session_id is the primary's own id slice
+            const was_primary = if (target.session_id) |primary| primary.ptr == attached.id.ptr else false;
+            target.fetchDisableForSession(attached.id);
+            _ = bc.detachSession(attached.id);
+            if (was_primary) {
+                // The guest attached first. The next session on the target
+                // takes over, else its page events would stop: the handlers
+                // need a primary.
+                for (bc.attached_sessions.values()) |other| {
+                    if (other.target == target and other.link != guest) {
+                        target.session_id = other.id;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatch(arena.allocator(), .{ .cdp = self }, msg, null);
+    if (std.mem.findScalar(*Link, self.guests.items, guest)) |i| {
+        _ = self.guests.swapRemove(i);
+    }
+    const close_frame = if (err) |e| WS.errorReply(e) orelse &WS.CLOSE_NORMAL else &WS.CLOSE_NORMAL;
+    guest.send(close_frame) catch {};
+    guest.destroy();
+    log.info(.cdp, "guest left", .{ .guests = self.guests.items.len, .err = err });
 }
 
 pub const SendJSONOpts = struct {
     size_hint: usize = 0,
+    session_id: ?[]const u8 = null,
 };
 pub fn sendJSON(self: *CDP, message: anytype, opts: SendJSONOpts) !void {
-    try self.link.sendJSON(message, .{
-        .size_hint = opts.size_hint,
+    return sendTo(self.linkFor(opts.session_id), message, opts.size_hint);
+}
+
+fn sendTo(link: *Link, message: anytype, size_hint: usize) !void {
+    try link.sendJSON(message, .{
+        .size_hint = size_hint,
         .stringify = .{ .emit_null_optional_fields = false },
     });
+}
+
+// The connection that attached `session_id`. The browser's own one for
+// anything a guest didn't attach (the browser session, STARTUP, no session).
+pub fn linkFor(self: *CDP, session_id: ?[]const u8) *Link {
+    if (self.guests.items.len == 0) {
+        return &self.link;
+    }
+    const id = session_id orelse return &self.link;
+    const attached = self.findAttachedSession(id) orelse return &self.link;
+    return attached.link;
 }
 
 // Parse-then-dispatch entry point. Used by:
@@ -211,18 +255,18 @@ pub fn sendJSON(self: *CDP, message: anytype, opts: SendJSONOpts) !void {
 // onMessage.
 // `target_session_id` routes a page command that has no sessionId of its own
 // (Target.sendMessageToTarget wraps one).
-pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8, target_session_id: ?[]const u8) !void {
+pub fn dispatch(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link, str: []const u8, target_session_id: ?[]const u8) !void {
     var raw = str;
     const input = json_input.parseLeaky(InputMessage, arena, &raw, .{
         .ignore_unknown_fields = true,
     }) catch return error.InvalidJSON;
-    return self.dispatchParsed(arena, sender, raw, input, target_session_id);
+    return self.dispatchParsed(arena, sender, link, raw, input, target_session_id);
 }
 
 // Dispatch a pre-parsed CDP message. The caller is responsible for
 // keeping `str` and the backing storage for `input`'s string slices
 // alive for the duration of the call.
-fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []const u8, input: InputMessage, target_session_id: ?[]const u8) !void {
+fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link, str: []const u8, input: InputMessage, target_session_id: ?[]const u8) !void {
     self.dispatch_depth += 1;
     defer self.dispatch_depth -= 1;
     lp.metrics.serve_commands.incr(.cdp);
@@ -236,35 +280,25 @@ fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, str: []c
             .session_id = input.sessionId,
         },
         .cdp = self,
+        .link = link,
         .arena = arena,
         .sender = sender,
-        .browser_context = self.browser_context,
+        .browser_context = self.defaultContext(),
         .routing_session_id = input.sessionId orelse target_session_id,
     };
 
-    if (command.routing_session_id) |sid| {
-        if (self.contextForSession(sid)) |bc| command.browser_context = bc;
-    }
-    if (command.params(struct { browserContextId: ?[]const u8 = null, targetId: ?[]const u8 = null, sessionId: ?[]const u8 = null }) catch null) |params| {
-        if (params.browserContextId) |bid| {
-            if (self.findBrowserContext(bid)) |bc| {
-                command.browser_context = bc;
-            } else if (!std.mem.eql(u8, input.method, "Target.disposeBrowserContext")) {
-                return command.sendError(-31998, if (self.browser_context == null) "BrowserContextNotLoaded" else "UnknownBrowserContextId", .{});
-            }
-        } else if (params.sessionId) |sid| {
-            if (self.contextForSession(sid)) |bc| command.browser_context = bc;
-        } else if (params.targetId) |tid| {
-            if (self.contextForTarget(tid)) |bc| command.browser_context = bc;
-        }
+    const attached = if (command.routing_session_id) |sid| self.findAttachedSession(sid) else null;
+    if (link != &self.link and !guestAllowed(input.method, attached != null)) {
+        return command.sendError(-32000, "Not allowed on a connection that joined the browser", .{});
     }
 
-    // See dispatchStartupCommand for more info on this.
-    var is_startup = false;
-    if (input.sessionId) |input_session_id| {
-        if (std.mem.eql(u8, input_session_id, "STARTUP")) {
-            is_startup = true;
-        } else if (self.isValidSessionId(input_session_id) == false) {
+    const is_startup = if (input.sessionId) |id| std.mem.eql(u8, id, "STARTUP") else false;
+    if (attached) |session| {
+        // Only the connection that attached the session may use it.
+        if (session.link != link) return command.sendError(-32001, "Unknown sessionId", .{});
+        command.browser_context = session.target.bc;
+    } else if (input.sessionId) |id| {
+        if (!is_startup and !self.browser_sessions.contains(id)) {
             return command.sendError(-32001, "Unknown sessionId", .{});
         }
     }
@@ -410,17 +444,60 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
 }
 
 pub fn resolveSessionId(self: *const CDP, input_session_id: []const u8) ?[]const u8 {
-    if (self.browser_session_id) |browser_session_id| {
-        if (std.mem.eql(u8, browser_session_id, input_session_id)) {
-            return browser_session_id;
-        }
+    if (self.browser_sessions.getKey(input_session_id)) |browser_session_id| {
+        return browser_session_id;
     }
-    const bc = self.contextForSession(input_session_id) orelse return null;
-    return bc.attached_sessions.getKey(input_session_id);
+    const attached = self.findAttachedSession(input_session_id) orelse return null;
+    return attached.id;
 }
 
-fn isValidSessionId(self: *const CDP, input_session_id: []const u8) bool {
-    return self.resolveSessionId(input_session_id) != null;
+// What a connection that joined the browser (sharedbrowser) may send.
+// Much of the state is the target's or the browser's, not the session's (e.g.
+// Network.enable, the UA override, auto-attach): a guest changing it would
+// change it for the browser's own connection. So a guest gets what Hermes'
+// supervisor uses, plus what only reads or only touches its own session.
+// Fetch.enable is the exception: interception is the target's, so a guest's
+// takes it over (Hermes' dialog bridge needs it).
+const GuestScope = enum {
+    any,
+    // Only on one of its own page sessions. Without one, the command lands on
+    // the first target and the owner's session: its events (requestPaused
+    // too) go to the owner, and an interception the guest enabled outlives it.
+    page_session,
+};
+const guest_commands = std.StaticStringMap(GuestScope).initComptime(.{
+    .{ "Browser.getVersion", .any },
+    .{ "Target.getTargets", .any },
+    .{ "Target.getTargetInfo", .any },
+    .{ "Target.createTarget", .any },
+    .{ "Target.attachToTarget", .any },
+    .{ "Target.attachToBrowserTarget", .any },
+    .{ "Target.detachFromTarget", .any },
+    .{ "Target.setAutoAttach", .page_session },
+    .{ "Runtime.enable", .page_session },
+    .{ "Runtime.disable", .page_session },
+    .{ "Runtime.evaluate", .page_session },
+    .{ "Page.enable", .page_session },
+    .{ "Page.disable", .page_session },
+    .{ "Page.getFrameTree", .page_session },
+    .{ "Page.addScriptToEvaluateOnNewDocument", .page_session },
+    .{ "Page.handleJavaScriptDialog", .page_session },
+    .{ "Input.insertText", .page_session },
+    .{ "Fetch.enable", .page_session },
+    .{ "Fetch.disable", .page_session },
+    .{ "Fetch.continueRequest", .page_session },
+    .{ "Fetch.fulfillRequest", .page_session },
+});
+
+fn guestAllowed(method: []const u8, page_session: bool) bool {
+    return switch (guest_commands.get(method) orelse return false) {
+        .any => true,
+        .page_session => page_session,
+    };
+}
+
+pub fn defaultContext(self: *const CDP) ?*BrowserContext {
+    return if (self.browser_contexts.items.len == 0) null else self.browser_contexts.items[0];
 }
 
 pub fn findBrowserContext(self: *const CDP, id: []const u8) ?*BrowserContext {
@@ -430,45 +507,34 @@ pub fn findBrowserContext(self: *const CDP, id: []const u8) ?*BrowserContext {
     return null;
 }
 
-fn contextForSession(self: *const CDP, sid: []const u8) ?*BrowserContext {
+pub fn findAttachedSession(self: *const CDP, sid: []const u8) ?*BrowserContext.AttachedSession {
     for (self.browser_contexts.items) |bc| {
-        if (bc.attached_sessions.contains(sid)) return bc;
+        if (bc.attached_sessions.get(sid)) |session| return session;
     }
     return null;
 }
 
-fn contextForTarget(self: *const CDP, tid: []const u8) ?*BrowserContext {
-    for (self.browser_contexts.items) |bc| {
-        if (bc.findTarget(tid) != null) return bc;
-    }
-    return null;
-}
-
-pub fn createBrowserContext(self: *CDP) ![]const u8 {
+pub fn createBrowserContext(self: *CDP) !*BrowserContext {
     const bc = try self.allocator.create(BrowserContext);
     errdefer self.allocator.destroy(bc);
     const id = self.browser_context_id_gen.next();
     try BrowserContext.init(bc, id, self);
-    errdefer {
-        bc.deinit();
-        bc.destroyResources();
-    }
+    errdefer bc.deinit();
     try self.browser_contexts.append(self.allocator, bc);
-    if (self.browser_context == null) self.browser_context = bc;
     bc.session.permissions = self.pending_permissions;
     self.pending_permissions = .{};
     bc.session.geolocation_override = self.pending_geolocation_override;
     self.pending_geolocation_override = null;
-    return bc.id;
+    return bc;
 }
 
 pub fn disposeBrowserContext(self: *CDP) void {
-    self.disposeContext(self.browser_context orelse return);
+    self.disposeContext(self.defaultContext() orelse return);
 }
 
 pub fn disposeContext(self: *CDP, bc: *BrowserContext) void {
     if (self.timezone_override_context == bc or
-        (self.timezone_override_context == null and self.browser_context == bc))
+        (self.timezone_override_context == null and self.defaultContext() == bc))
     {
         self.browser.clearTimezoneOverride();
         self.timezone_override_context = null;
@@ -484,50 +550,67 @@ pub fn disposeContext(self: *CDP, bc: *BrowserContext) void {
         }
     }
     bc.active = false;
-    self.browser_context = if (self.browser_contexts.items.len > 0) self.browser_contexts.items[0] else null;
 }
 
 fn reapContexts(self: *CDP) void {
     for (self.retired_contexts.items) |bc| {
         bc.deinit();
-        bc.destroyResources();
         self.allocator.destroy(bc);
     }
     self.retired_contexts.clearRetainingCapacity();
 }
 
 pub fn tick(self: *CDP) !void {
-    self.tick_depth += 1;
+    try self.tickExcept(null);
+}
+
+fn tickExcept(self: *CDP, waiting: ?*BrowserContext) !void {
+    self.dispatch_depth += 1;
     defer {
-        self.tick_depth -= 1;
-        if (self.tick_depth == 0 and self.dispatch_depth == 0) self.reapContexts();
+        self.dispatch_depth -= 1;
+        if (self.dispatch_depth == 0) self.reapContexts();
     }
-    const contexts = try self.allocator.dupe(*BrowserContext, self.browser_contexts.items);
-    defer self.allocator.free(contexts);
+    // With a single session we can wait directly on its network handles.
+    const live = self.browser_contexts.items;
+    if (waiting == null and live.len == 1) {
+        live[0].session.processDestroyQueues();
+        var runner = live[0].session.runner(.{});
+        return runner.tickCDP(200);
+    }
+    // An inbox command can grow or shrink the array while a runner ticks.
+    // Keep the short, common case off the heap.
+    var buffer: [8]*BrowserContext = undefined;
+    const contexts = if (live.len <= buffer.len) buffer[0..live.len] else try self.allocator.alloc(*BrowserContext, live.len);
+    defer if (contexts.ptr != &buffer) self.allocator.free(contexts);
+    @memcpy(contexts, live);
     for (contexts) |bc| {
-        if (!bc.active) continue;
+        if (!bc.active or bc == waiting) continue;
         bc.session.processDestroyQueues();
-        var runner = bc.session.runner(.{ .pump_peers = false });
+        var runner = bc.session.runner(.{});
         try runner.tickCDP(0);
     }
-    const wait_ms: u32 = if (self.dispatch_depth > 0 or self.tick_depth > 1) 0 else if (self.browser_contexts.items.len == 0) 200 else 5;
+    const wait_ms: u32 = if (waiting != null or self.dispatch_depth > 1) 0 else if (self.browser_contexts.items.len == 0) 200 else 5;
     _ = try self.browser.http_client.tick(wait_ms);
 }
 
-fn pumpPeers(ctx: *anyopaque) anyerror!void {
-    const self: *CDP = @ptrCast(@alignCast(ctx));
-    try self.tick();
+fn pumpPeers(ctx: *anyopaque) anyerror!bool {
+    const waiting: *BrowserContext = @ptrCast(@alignCast(ctx));
+    if (waiting.cdp.browser_contexts.items.len <= 1) return false;
+    try waiting.cdp.tickExcept(waiting);
+    return true;
 }
 
 const SendEventOpts = struct {
     session_id: ?[]const u8 = null,
+    // The connection to send it on, else finds it based on session_id
+    link: ?*Link = null,
 };
 pub fn sendEvent(self: *CDP, method: []const u8, p: anytype, opts: SendEventOpts) !void {
-    return self.sendJSON(.{
+    return sendTo(opts.link orelse self.linkFor(opts.session_id), .{
         .method = method,
         .params = if (comptime @typeInfo(@TypeOf(p)) == .null) struct {}{} else p,
         .sessionId = opts.session_id,
-    }, .{});
+    }, 0);
 }
 
 pub const BrowserContext = struct {
@@ -539,13 +622,20 @@ pub const BrowserContext = struct {
         id: []const u8,
         parent_id: ?[]const u8,
         target: *Target,
+        // The connection that attached it, which gets its events.
+        link: *Link,
         inspector_session: js.Inspector.Session,
-        log_enabled: bool = false,
+        page_enabled: bool = false,
+        // The domains this session enabled. As in Chrome, a domain's events
+        // go to each session that enabled it.
+        domains: std.EnumSet(Domain) = .empty,
+
+        pub const Domain = enum { log, network, runtime };
 
         /// V8 -> this session. Stamp OUR id on responses and events.
         pub fn onInspectorResponse(ctx: *anyopaque, _: u32, msg: []const u8) void {
             const self: *AttachedSession = @ptrCast(@alignCast(ctx));
-            self.target.bc.sendInspectorMessage(msg, self.id) catch |err| {
+            sendInspectorMessage(self.link, msg, self.id) catch |err| {
                 log.debug(.cdp, "send inspector response", .{ .err = err });
             };
         }
@@ -563,7 +653,7 @@ pub const BrowserContext = struct {
                 log.debug(.cdp, "inspector event", .{ .method = method, .session_id = self.id });
             }
 
-            self.target.bc.sendInspectorMessage(msg, self.id) catch |err| {
+            sendInspectorMessage(self.link, msg, self.id) catch |err| {
                 log.debug(.cdp, "send inspector event", .{ .err = err });
             };
         }
@@ -577,7 +667,6 @@ pub const BrowserContext = struct {
     // RELATION TO SESSION_ID
     session: *Session,
     active: bool = true,
-    context_arena: std.heap.ArenaAllocator,
     http_client: HttpClient,
 
     // Tied to the lifetime of the BrowserContext
@@ -585,7 +674,7 @@ pub const BrowserContext = struct {
 
     // From the parent's notification_arena.allocator(). Most of the CDP
     // code paths deal with a cmd which has its own arena (from the
-    // message_arena). But notifications happen outside of the typical CDP
+    // inbox message). But notifications happen outside of the typical CDP
     // request->response, and thus don't have a cmd and don't have an arena.
     notification_arena: Allocator,
 
@@ -598,9 +687,6 @@ pub const BrowserContext = struct {
     //
     // Request with a session id that isn't there is rejected.
     attached_sessions: std.StringArrayHashMapUnmanaged(*AttachedSession) = .empty,
-
-    http_proxy_changed: bool = false,
-    user_agent_changed: bool = false,
 
     download_session_id: ?[]const u8 = null,
 
@@ -630,14 +716,11 @@ pub const BrowserContext = struct {
             .id = id,
             .cdp = cdp,
             .session = session,
-            .context_arena = .init(allocator),
             .http_client = undefined,
-            .arena = undefined,
+            .arena = session.arena.allocator(),
             .notification_arena = cdp.notification_arena.allocator(),
             .notification = notification,
         };
-        errdefer self.context_arena.deinit();
-        self.arena = self.context_arena.allocator();
         self.id = try self.arena.dupe(u8, id);
         try self.http_client.init(cdp.app);
         errdefer self.http_client.deinit();
@@ -645,7 +728,7 @@ pub const BrowserContext = struct {
         self.http_client.obey_robots = cdp.browser.http_client.obey_robots;
         self.http_client.tls_verify = cdp.browser.http_client.tls_verify;
         session.setHttpClient(&self.http_client);
-        session.peer_pump = .{ .context = cdp, .run = pumpPeers };
+        session.peer_pump = .{ .context = self, .run = pumpPeers };
         errdefer session.setHttpClient(&cdp.browser.http_client);
         errdefer notification.unregisterAll(self);
 
@@ -674,7 +757,7 @@ pub const BrowserContext = struct {
         }
         self.detachAllSessions();
 
-        // Before closeSession: the targets must not process any new
+        // Before the session is freed: the targets must not process any new
         // notification, and their isolated world contexts must go before
         // the page contexts they're nested in. Each target leaves the list
         // before it's freed: its deinit can run callbacks (e.g. an aborted
@@ -690,11 +773,7 @@ pub const BrowserContext = struct {
         allocator.destroy(self.session);
         self.attached_sessions.deinit(allocator);
         self.notification.deinit();
-    }
-
-    fn destroyResources(self: *BrowserContext) void {
         self.http_client.deinit();
-        self.context_arena.deinit();
     }
 
     // A new target, not bound to a page yet: the next page created in the
@@ -736,7 +815,7 @@ pub const BrowserContext = struct {
     }
 
     // The target whose page has `root_frame_id` as root frame. Unlike
-    // targetForFrame, a child frame or a popup doesn't match.
+    // targetForFrame, a child frame doesn't match.
     pub fn findTargetByRootFrameId(self: *const BrowserContext, root_frame_id: u32) ?*Target {
         for (self.targets.items) |target| {
             if (target.frame_id == root_frame_id) {
@@ -746,8 +825,8 @@ pub const BrowserContext = struct {
         return null;
     }
 
-    // The target whose page `frame_id` belongs to: its root frame, a child
-    // frame or a popup.
+    // The target whose page `frame_id` belongs to: its root frame or a child
+    // frame.
     pub fn targetForFrame(self: *const BrowserContext, frame_id: u32) ?*Target {
         if (self.findTargetByRootFrameId(frame_id)) |target| {
             return target;
@@ -760,6 +839,11 @@ pub const BrowserContext = struct {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const target = self.findTargetByRootFrameId(event.frame_id) orelse return;
         @import("domains/page.zig").frameRemove(target);
+        if (event.closing and target.target_id == null and !target.closing) {
+            // A popup's target, never reported (see onFrameCreated): nothing
+            // else would free it. A reported one is freed by closeTarget.
+            self.removeTarget(target);
+        }
     }
 
     // A new top-level Page, or the replacement of one after a root
@@ -890,7 +974,7 @@ pub const BrowserContext = struct {
 
     /// Attaches `session_id` to `target` with its own inspector session.
     /// The id is copied into the context's arena.
-    pub fn attachSession(self: *BrowserContext, target: *Target, session_id: []const u8, parent_id: ?[]const u8) !*AttachedSession {
+    pub fn attachSession(self: *BrowserContext, target: *Target, session_id: []const u8, parent_id: ?[]const u8, link: *Link) !*AttachedSession {
         if (self.attached_sessions.contains(session_id)) {
             return error.SessionAlreadyAttached;
         }
@@ -901,8 +985,10 @@ pub const BrowserContext = struct {
 
         attached.* = .{
             .id = try self.arena.dupe(u8, session_id),
-            .parent_id = parent_id,
+            // A parent attached to another context may be disposed first.
+            .parent_id = if (parent_id) |id| try self.arena.dupe(u8, id) else null,
             .target = target,
+            .link = link,
             .inspector_session = undefined,
         };
         attached.inspector_session.init(self.inspector(), target.group_id, attached);
@@ -921,6 +1007,12 @@ pub const BrowserContext = struct {
             if (std.mem.eql(u8, primary, session_id)) {
                 target.session_id = null;
             }
+        }
+        if (kv.value.domains.contains(.network)) {
+            target.networkDisable(kv.value);
+        }
+        if (kv.value.domains.contains(.runtime)) {
+            target.runtimeDisable(kv.value);
         }
         self.destroySession(kv.value);
         return true;
@@ -970,10 +1062,9 @@ pub const BrowserContext = struct {
     // This is hacky x 2. First, we create the JSON payload by gluing the
     // session_id onto it. Second, we're much more client/websocket aware than
     // we should be.
-    fn sendInspectorMessage(self: *BrowserContext, msg: []const u8, session_id: []const u8) !void {
-        const cdp = self.cdp;
-        const allocator = cdp.link.acquireSendArena();
-        defer cdp.link.releaseSendArena();
+    fn sendInspectorMessage(link: *Link, msg: []const u8, session_id: []const u8) !void {
+        const allocator = link.acquireSendArena();
+        defer link.releaseSendArena();
 
         const field = ",\"sessionId\":\"";
 
@@ -999,7 +1090,7 @@ pub const BrowserContext = struct {
             std.debug.assert(buf.items.len == message_len);
         }
 
-        try cdp.link.sendJSONRaw(buf);
+        try link.sendJSONRaw(buf);
     }
 };
 
@@ -1140,6 +1231,9 @@ pub const Command = struct {
     // reference to our CDP instance
     cdp: *CDP,
 
+    // The connection the command came from: sessions it attaches are its.
+    link: *Link,
+
     // The browser context this command targets
     browser_context: ?*BrowserContext,
 
@@ -1151,19 +1245,19 @@ pub const Command = struct {
     // The command input (the id, optional session_id, params, ...)
     input: Input,
 
-    // In most cases, Sender is going to be cdp itself. We'll call
-    // sender.sendJSON() and CDP will send it to the client. But some
+    // In most cases, Sender is the connection the command came from. We'll call
+    // sender.sendJSON() and the reply goes to that client. But some
     // commands are dispatched internally, in which cases the Sender will
     // be code to capture the data that we were "sending".
     sender: Sender,
 
     const Sender = union(enum) {
-        cdp: *CDP,
+        link: *Link,
         capture: *std.Io.Writer,
 
         pub fn sendJSON(self: Sender, message: anytype, opts: SendJSONOpts) !void {
             switch (self) {
-                .cdp => |cdp| return cdp.sendJSON(message, opts),
+                .link => |link| return sendTo(link, message, opts.size_hint),
                 .capture => |writer| {
                     return std.json.Stringify.value(message, .{
                         .emit_null_optional_fields = false,
@@ -1198,13 +1292,29 @@ pub const Command = struct {
         return if (bc.targets.items.len > 0) bc.targets.items[0] else error.TargetNotLoaded;
     }
 
+    // Only commands that accept a browserContextId can override the
+    // session's context. An invalid id must never fall back to a live peer.
+    pub fn contextForId(self: *const Command, id: ?[]const u8) !?*BrowserContext {
+        const requested = id orelse return self.browser_context;
+        if (self.browser_context == null) return error.BrowserContextNotLoaded;
+        return self.cdp.findBrowserContext(requested) orelse error.UnknownBrowserContextId;
+    }
+
     pub fn httpClient(self: *const Command) *HttpClient {
         return if (self.browser_context) |bc| bc.session.http_client else &self.cdp.browser.http_client;
     }
 
+    // The page session the command was sent through, else its target's
+    // first session. Null without a page target or session.
+    pub fn attachedSession(self: *const Command) ?*BrowserContext.AttachedSession {
+        const bc = self.browser_context orelse return null;
+        const t = self.target() catch return null;
+        const session_id = self.routing_session_id orelse t.session_id orelse return null;
+        return bc.attached_sessions.get(session_id);
+    }
+
     pub fn createBrowserContext(self: *Command) !*BrowserContext {
-        const id = try self.cdp.createBrowserContext();
-        self.browser_context = self.cdp.findBrowserContext(id);
+        self.browser_context = try self.cdp.createBrowserContext();
         return self.browser_context.?;
     }
 

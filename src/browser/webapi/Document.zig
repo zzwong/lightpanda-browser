@@ -26,25 +26,28 @@ const EventTarget = @import("EventTarget.zig");
 const URL = @import("../URL.zig");
 const IdMap = @import("../IdMap.zig");
 const js = @import("../js/js.zig");
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 const layout = @import("../layout.zig");
 const Parser = @import("../parser/Parser.zig");
 const StyleManager = @import("../StyleManager.zig");
 const exec_command = @import("../frame/exec_command.zig");
 
+const Selector = @import("selector/Selector.zig");
+const FontFaceSet = @import("css/FontFaceSet.zig");
+const CSSStyleSheet = @import("css/CSSStyleSheet.zig");
+const StyleSheetList = @import("css/StyleSheetList.zig");
+const AdoptedStyleSheets = @import("css/AdoptedStyleSheets.zig");
+const DocumentTimeline = @import("animation/DocumentTimeline.zig");
+
 const Node = @import("Node.zig");
 const Element = @import("Element.zig");
 const Location = @import("Location.zig");
 const collections = @import("collections.zig");
-const Selector = @import("selector/Selector.zig");
 const DOMTreeWalker = @import("DOMTreeWalker.zig");
 const TreeWalker = @import("TreeWalker.zig");
 const DOMNodeIterator = @import("DOMNodeIterator.zig");
 const DOMImplementation = @import("DOMImplementation.zig");
-const StyleSheetList = @import("css/StyleSheetList.zig");
-const FontFaceSet = @import("css/FontFaceSet.zig");
-const DocumentTimeline = @import("animation/DocumentTimeline.zig");
 const Selection = @import("Selection.zig");
 const ModelContext = @import("ModelContext.zig");
 const Sanitizer = @import("Sanitizer.zig");
@@ -64,7 +67,7 @@ pub const Proto = Node;
 
 _type: Type,
 _proto: *Node,
-_page: *Page,
+_page_group: *PageGroup,
 _index: u32, // browser.documents index
 _frame: ?*Frame = null,
 _template_contents_owner: ?*Document = null,
@@ -98,7 +101,7 @@ _close_requested: bool = false,
 _exec_command_running: bool = false,
 _exec_command_settings: exec_command.Settings = .{},
 _design_mode: bool = false,
-_adopted_style_sheets: ?js.Object.Global = null,
+_adopted_style_sheets: AdoptedStyleSheets = .{},
 _selection: Selection = .{ ._rc = .init(1) },
 // extent() cache, keyed on layout version.
 _extent: ?struct {
@@ -121,10 +124,10 @@ _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
 // document.open/close/write/writeln must throw InvalidStateError.
 _throw_on_dynamic_markup_insertion_counter: u32 = 0,
 
-pub fn deinit(self: *Document, page: *Page) void {
-    self._selection.releaseRef(page);
+pub fn deinit(self: *Document, group: *PageGroup) void {
+    self._selection.releaseRef(group);
     if (self._fonts) |f| {
-        f.releaseRef(page);
+        f.releaseRef(group);
     }
 }
 
@@ -432,7 +435,7 @@ pub fn createElementNS(self: *Document, namespace: ?[]const u8, name: []const u8
     if (ns == .unknown) {
         if (namespace) |uri| {
             const duped = try frame.dupeString(uri);
-            try self._page.element_namespace_uris.put(self._page.arena, node.as(Element), duped);
+            try self._page_group.element_namespace_uris.put(self._page_group.arena, node.as(Element), duped);
         }
     }
     return node.as(Element);
@@ -794,24 +797,20 @@ fn createNodeIterator(_: *const Document, root: *Node, what_to_show: ?js.Value, 
 }
 
 pub fn evaluate(
-    self: *Document,
+    _: *const Document,
     expression: []const u8,
-    context_node: ?*Node,
+    context_node: *Node,
     resolver: ?js.Value,
     result_type: ?u16,
     result: ?*XPathResult,
     frame: *Frame,
 ) !*XPathResult {
     // resolver/result are no-ops in HTML mode (decision #2).
-    // Null/missing context_node falls back to the document — matches the
-    // polyfill (decision #2). Firefox throws TypeError on a *missing*
-    // arg, but the bridge can't distinguish "missing" from "explicit
-    // null" here, so polyfill parity wins for the ambiguity.
     _ = resolver;
     _ = result;
     return XPathResult.fromExpression(
         expression,
-        context_node orelse self.asNode(),
+        context_node,
         result_type orelse XPathResult.ANY_TYPE,
         frame,
     );
@@ -850,16 +849,8 @@ fn getReadyState(self: *const Document) []const u8 {
 }
 
 pub fn getActiveElement(self: *Document) ?*Element {
-    if (self._active_element) |el| {
-        // A focused element inside a shadow tree is exposed as its outermost
-        // host; one in a detached tree isn't exposed at all.
-        var candidate = el;
-        while (candidate.asNode().containingShadowRoot()) |shadow| {
-            candidate = shadow._host;
-        }
-        if (candidate.asNode().getRootNode(.{}) == self.asNode()) {
-            return candidate;
-        }
+    if (self.focusedHost()) |host| {
+        return host;
     }
 
     // Default to body if it exists
@@ -871,6 +862,23 @@ pub fn getActiveElement(self: *Document) ?*Element {
 
     // Fallback to document element
     return self.getDocumentElement();
+}
+
+/// The focused element itself, inside any shadow tree, where `activeElement`
+/// gives its outermost host. Null when nothing in this document has focus.
+pub fn getFocusedElement(self: *Document) ?*Element {
+    _ = self.focusedHost() orelse return null;
+    return self._active_element;
+}
+
+/// A focused element inside a shadow tree is exposed as its outermost host;
+/// one in a detached tree isn't exposed at all.
+fn focusedHost(self: *Document) ?*Element {
+    var candidate = self._active_element orelse return null;
+    while (candidate.asNode().containingShadowRoot()) |shadow| {
+        candidate = shadow._host;
+    }
+    return if (candidate.asNode().getRootNode(.{}) == self.asNode()) candidate else null;
 }
 
 /// Focus takes part in the cascade (`:focus`, `:focus-within`), so every write
@@ -1072,7 +1080,7 @@ fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool
     // The elements whose scroll moves their content, compared with each box
     // the walk opens. Null: too many to compare, each box is looked up.
     var scroller_buf: [layout.max_scrollers]layout.Scroller = undefined;
-    const scrollers: ?[]const layout.Scroller = if (owner.page.element_scroll_positions.count() == 0) &.{} else layout.scrollers(owner, &scroller_buf);
+    const scrollers: ?[]const layout.Scroller = if (owner.page_group.element_scroll_positions.count() == 0) &.{} else layout.scrollers(owner, &scroller_buf);
     // Most pages scroll no element: their walk has no scroll shift in it,
     // which every box a recording walk visits would pay for
     if (scrollers) |list| {
@@ -1186,7 +1194,7 @@ fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.
                 if (inside and HitLevel.clippedAt(levels.items, level, element, facts, .{ .x = x, .y = y, .ignore_x = ignore_x }, owner, frame) == false) {
                     const own = try HitLevel.stackingOf(frame.local_arena, levels.items, level, element, facts, style_manager);
                     const order = own.order();
-                    if (hit == null or order.covers(hit_order)) {
+                    if (hit == null or order.covers(hit_order, owner)) {
                         hit = element;
                         hit_order = order;
                     }
@@ -1427,10 +1435,13 @@ const HitLevel = struct {
             .absolute, .fixed => .line,
             .static, .sticky, .relative => if (level.row) .row else switch (facts.line) {
                 .cell => .row,
-                .block => null,
+                .block, .float => null,
                 .line => .line,
             },
         };
+        if (line_mode == null and facts.line == .float) {
+            x += layout.floatLeft(element, parent, owner);
+        }
         if (line_mode) |mode| {
             if (level.cursor == null) {
                 level.cursor = .init(parent.asNode(), mode, frame);
@@ -1864,7 +1875,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
         // Erase all event listeners and handlers of the document
         try frame._event_manager.removeShadowIncludingDescendants(call_frame.local_arena, doc_node);
         if (frame.document == self) {
-            frame.page.event_listeners.removeTarget(frame.window.asEventTarget());
+            frame.page_group.event_listeners.removeTarget(frame.window.asEventTarget());
         }
     }
 
@@ -1984,13 +1995,7 @@ fn getChildElementCount(self: *Document) u32 {
 }
 
 fn getAdoptedStyleSheets(self: *Document, frame: *Frame) !js.Object.Global {
-    if (self._adopted_style_sheets) |ass| {
-        return ass;
-    }
-    const js_arr = frame.js.local.?.newArray(0);
-    const js_obj = js_arr.toObject();
-    self._adopted_style_sheets = try js_obj.persist();
-    return self._adopted_style_sheets.?;
+    return self._adopted_style_sheets.get(frame);
 }
 
 fn getFullscreenElement(_: *const Document) ?*Element {
@@ -2045,8 +2050,8 @@ fn hasFocus(self: *Document) bool {
     }
 }
 
-fn setAdoptedStyleSheets(self: *Document, sheets: js.Object) !void {
-    self._adopted_style_sheets = try sheets.persist();
+fn setAdoptedStyleSheets(self: *Document, sheets: []const *CSSStyleSheet, frame: *Frame) !void {
+    return self._adopted_style_sheets.set(sheets, self, frame);
 }
 
 // Validates that nodes can be inserted into a Document, respecting Document constraints:

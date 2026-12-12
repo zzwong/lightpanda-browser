@@ -241,8 +241,13 @@ fn compoundNeverMatches(compound: Selector.Compound) bool {
         switch (part) {
             .never => return true,
             .pseudo_class => |pseudo| switch (pseudo) {
-                // No pointer, no keyboard, no history, no tree-scoped sheets
-                .hover, .active, .focus_visible, .visited, .host => return true,
+                // Unsupported interaction states and history
+                .active, .focus_visible, .visited => return true,
+                .host_matching => |argument| {
+                    if (compoundNeverMatches(argument)) {
+                        return true;
+                    }
+                },
                 // One argument has to match. Not :not(): it matches when
                 // its arguments don't.
                 .is, .where, .has => |list| {
@@ -686,6 +691,19 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
 
             if (selectors.len == 0) return error.InvalidPseudoClass;
             return .{ .not = try selectors.toSlice(arena) };
+        }
+
+        if (std.mem.eql(u8, name, "host")) {
+            // :host(<compound-selector>)
+            _ = self.skipSpaces();
+            const selector = try parse(arena, self.consumeUntilCommaOrParen());
+            if (selector.segments().len != 0 or selector.hasPseudoElement()) {
+                return error.InvalidPseudoClass;
+            }
+            _ = self.skipSpaces();
+            if (self.peek() != ')') return error.InvalidPseudoClass;
+            self.input = self.input[1..];
+            return .{ .host_matching = selector.first() };
         }
 
         if (std.mem.eql(u8, name, "is")) {
@@ -2428,27 +2446,32 @@ test "Selector: Parser caps parts and segments at Selector.max_len" {
 test "Selector: Parser flags a selector no element can match" {
     const arena = testing.arena_allocator;
     const cases = [_]struct { []const u8, bool }{
-        .{ "a:hover", true },
+        .{ "a:hover", false },
+        .{ "a:active", true },
         .{ ".a:active", true },
         .{ ":focus-visible", true },
         .{ "a:visited", true },
-        .{ ":host", true },
+        // the host, from its shadow tree's sheets
+        .{ ":host", false },
+        .{ ":host(.a) .b", false },
+        .{ ":host(:active)", true },
         // in any compound
-        .{ ".menu:hover .item", true },
-        .{ ".a:hover > .b", true },
-        .{ ".a:hover + .b ~ .c", true },
+        .{ ".menu:hover .item", false },
+        .{ ".menu:active .item", true },
+        .{ ".a:active > .b", true },
+        .{ ".a:active + .b ~ .c", true },
         // an :is(), :where() or :has() whose every argument is one
-        .{ ":where(.a:hover)", true },
-        .{ ":is(.a:hover, .b:active) .c", true },
-        .{ ".a:has(.b:hover)", true },
-        .{ ".a:has(> .b:hover, ~ .c:active)", true },
-        .{ ":where(:is(.a:hover))", true },
-        .{ ":where(.a, .b:hover)", false },
-        .{ ":is(.a:hover, .a:focus-within) .b", false },
-        .{ ".a:has(.b:hover, .c)", false },
+        .{ ":where(.a:active)", true },
+        .{ ":is(.a:active, .b:active) .c", true },
+        .{ ".a:has(.b:active)", true },
+        .{ ".a:has(> .b:active, ~ .c:active)", true },
+        .{ ":where(:is(.a:active))", true },
+        .{ ":where(.a, .b:active)", false },
+        .{ ":is(.a:active, .a:focus-within) .b", false },
+        .{ ".a:has(.b:active, .c)", false },
         // :not() matches when its argument doesn't
-        .{ ".a:not(:hover)", false },
-        .{ ":not(:where(.a:hover))", false },
+        .{ ".a:not(:active)", false },
+        .{ ":not(:where(.a:active))", false },
         // these do match
         .{ "input:focus", false },
         .{ ".a:focus-within .b", false },
@@ -2469,17 +2492,17 @@ test "Selector: Parser flags a selector no element can match" {
     try testing.expectEqual(0, (try parseList(arena, "a[href^=\"\"] b")).len);
 
     // parseList keeps the selectors of a list that can match, in order
-    const list = try parseList(arena, "a:hover, b, .c:active .d, i");
+    const list = try parseList(arena, "a:active, b, .c:active .d, i");
     try testing.expectEqual(2, list.len);
     try testing.expectEqual(.b, list[0].first().parts[0].tag);
     try testing.expectEqual(.i, list[1].first().parts[0].tag);
-    try testing.expectEqual(4, (try parseAll(arena, "a:hover, b, .c:active .d, i")).len);
+    try testing.expectEqual(4, (try parseAll(arena, "a:active, b, .c:active .d, i")).len);
 
     // an argument stays, for the specificity
-    const nested = try parseList(arena, ":is(.a, #b:hover)");
+    const nested = try parseList(arena, ":is(.a, #b:active)");
     try testing.expectEqual(2, nested[0].first().parts[0].pseudo_class.is.len);
 
     // dropped, not forgiven
-    try testing.expectError(error.InvalidSelector, parseList(arena, "a:hover,"));
-    try testing.expectError(error.InvalidSelector, parseList(arena, "a:hover, ,b"));
+    try testing.expectError(error.InvalidSelector, parseList(arena, "a:active,"));
+    try testing.expectError(error.InvalidSelector, parseList(arena, "a:active, ,b"));
 }

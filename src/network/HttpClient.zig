@@ -1617,6 +1617,7 @@ const SyncContext = struct {
             self.script_cache = .{
                 .key = try allocator.dupe(u8, sc.key),
                 .bytes = if (sc.bytes) |b| try allocator.dupe(u8, b) else null,
+                .muted = sc.muted,
             };
         }
 
@@ -1776,8 +1777,8 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
                 };
                 break :blk false;
             },
-            .ping => |body| blk: {
-                driver.onPing(body);
+            .ping => |ping| blk: {
+                driver.onPing(ping);
                 break :blk false;
             },
             .link => |link| blk: {
@@ -1786,6 +1787,10 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
             },
             .bidi_http => |command| blk: {
                 driver.onHttp(command);
+                break :blk false;
+            },
+            .guest_gone => |gone| blk: {
+                driver.onGuestGone(gone);
                 break :blk false;
             },
             .quit => blk: {
@@ -1823,13 +1828,15 @@ fn allowDuringSyncWait(msg: *Inbox.Message) bool {
         .bidi => |b| isBidiInterceptionMethod(if (b.input) |input| input.method else null),
         // HTTP WebDriver has no request interception.
         .bidi_http => false,
+        // detaches the guest's sessions, which JS on the stack may be using
+        .guest_gone => false,
     };
 }
 
 fn isTerminal(msg: *Inbox.Message) bool {
     return switch (msg.payload) {
         .close, .disconnect, .quit => true,
-        .ping, .cdp, .bidi, .link, .bidi_http => false,
+        .ping, .cdp, .bidi, .link, .bidi_http, .guest_gone => false,
     };
 }
 
@@ -1848,7 +1855,8 @@ fn isBidiInterceptionMethod(method_: ?[]const u8) bool {
     return std.mem.eql(u8, method, "network.continueRequest") or
         std.mem.eql(u8, method, "network.failRequest") or
         std.mem.eql(u8, method, "network.provideResponse") or
-        std.mem.eql(u8, method, "network.continueResponse");
+        std.mem.eql(u8, method, "network.continueResponse") or
+        std.mem.eql(u8, method, "network.continueWithAuth");
 }
 
 // True for inbox messages that mean "this page/connection is going away".
@@ -1858,8 +1866,9 @@ fn isBidiInterceptionMethod(method_: ?[]const u8) bool {
 fn isSyncWaitInterrupt(msg: *Inbox.Message) bool {
     return switch (msg.payload) {
         .close, .disconnect, .quit => true,
-        .ping, .link => false,
-        .cdp => |c| isTeardownMethod(c.input.method),
+        .ping, .link, .guest_gone => false,
+        // a guest's is refused (CDP.guest_commands): it mustn't cut a fetch short
+        .cdp => |c| isTeardownMethod(c.input.method) and c.link.guest == false,
         .bidi => |b| isBidiTeardownMethod(if (b.input) |input| input.method else null),
         // DELETE /session arrives as .quit.
         .bidi_http => |command| command == .close_window,
@@ -2257,6 +2266,9 @@ pub const Request = struct {
         stylesheet,
         eventsource,
         image,
+        // <audio> and <video> sources
+        audio,
+        video,
         text_track,
         worker,
         // navigator.sendBeacon
@@ -2278,6 +2290,7 @@ pub const Request = struct {
                 .stylesheet => "Stylesheet",
                 .eventsource => "EventSource",
                 .image => "Image",
+                .audio, .video => "Media",
                 .text_track => "TextTrack",
                 .worker => "Script",
                 .beacon => "Ping",
@@ -2441,13 +2454,37 @@ pub const SyncResponse = struct {
     }
 };
 
-// CDP Fetch.continueWithAuth: resume a transfer parked on an auth
-// challenge. The auth retry goes straight back to the network — it already
-// passed the request-side pipeline on its first attempt.
-pub fn continueTransfer(self: *Client, transfer: *Transfer) !void {
+// Answers the auth challenge a transfer is parked on (CDP's
+// Fetch.continueWithAuth, BiDi's network.continueWithAuth). With
+// credentials, the request is sent again with them, and a new challenge
+// parks it again. Without, the 401 or 407 response that raised the
+// challenge is delivered.
+pub fn answerAuthChallenge(self: *Client, transfer: *Transfer, credentials: ?http.AuthCredentials) !void {
+    const c = credentials orelse return self.cancelAuthChallenge(transfer);
+    {
+        // The transfer is still parked: if the credentials can't be built,
+        // release it. Scoped so the errdefer doesn't cover
+        // continueTransfer, which handles its own failures.
+        errdefer transfer.abortAuthChallenge();
+        // curl splits the pair at the first ":". A ":" in the username
+        // would move it: Basic auth doesn't allow one there anyway.
+        transfer.updateCredentials(try transfer.arena.allocator().printSentinel("{s}:{s}", .{ c.username, c.password }, 0));
+    }
+    return self.continueTransfer(transfer);
+}
+
+// Resumes a transfer parked on an auth challenge, with its new
+// credentials. The auth retry goes straight back to the network — it
+// already passed the request-side pipeline on its first attempt.
+fn continueTransfer(self: *Client, transfer: *Transfer) !void {
     if (comptime lp.IS_DEBUG) {
         log.debug(.http, "continue transfer", .{ .intercepted = self.intercepted });
     }
+
+    // The retry goes out with credentials the lookup/revalidation above
+    // didn't know about, so the first attempt's cache intent no longer
+    // applies, as with a redirect.
+    transfer.dropCacheIntent();
 
     transfer.unpark();
     self.processTransfer(transfer) catch |err| {
@@ -2456,9 +2493,9 @@ pub fn continueTransfer(self: *Client, transfer: *Transfer) !void {
     };
 }
 
-// CDP Fetch.continueWithAuth with Default or CancelAuth: drop the challenge
-// and deliver the 401/407 response that raised it, materialized before the
-// transfer was parked. A refused CONNECT has no such response and fails.
+// Drops the challenge a transfer is parked on, and delivers the 401/407
+// response that raised it, materialized before the transfer was parked. A
+// refused CONNECT has no such response and fails.
 pub fn cancelAuthChallenge(self: *Client, transfer: *Transfer) !void {
     if (comptime lp.IS_DEBUG) {
         log.debug(.http, "cancel auth challenge", .{ .intercepted = self.intercepted });
@@ -2938,6 +2975,8 @@ pub const Transfer = struct {
             .script => "script",
             .stylesheet => "style",
             .image => "image",
+            .audio => "audio",
+            .video => "video",
             .text_track => "track",
             .worker => "worker",
         };
@@ -3777,6 +3816,8 @@ pub const Transfer = struct {
                 .stylesheet => "link",
                 .eventsource, .worker => "other",
                 .image => "img",
+                .audio => "audio",
+                .video => "video",
                 .text_track => "track",
                 .beacon => "beacon",
                 .download => unreachable, // timingTarget skips downloads
@@ -3952,7 +3993,7 @@ pub const Transfer = struct {
         self.setResponseHead(cached.status, cached.content_type);
         self.setResponseHeaders(cached.headers);
         self._from_cache = true;
-        self.script_cache = .{ .key = self._cache_key, .bytes = cached.script_cache };
+        self.script_cache = .{ .key = self._cache_key, .bytes = cached.script_cache, .muted = cached.script_cache_muted };
         self._timing.cache = cache_state;
         self._content_length = body.len;
         // A revalidated entry keeps the size of the 304 that crossed the wire.
@@ -4107,7 +4148,7 @@ pub const Transfer = struct {
             // generates it, so the entry is inert there.
             try conn.addRawHeader("Expect:");
         }
-        try conn.secretHeaders(&client.network.config.http_headers);
+        try conn.secretHeaders(&client.network.config.http_headers, client.use_proxy);
         try conn.commitHeaders();
 
         // Add cookies from cookie jar.
@@ -4226,12 +4267,7 @@ pub const Transfer = struct {
             return error.TooManyRedirects;
         }
 
-        if (transfer._cache_intent == .revalidate) {
-            transfer._cache_intent.revalidate.data.deinit(transfer.client.allocator);
-            transfer.removeHeader("If-None-Match");
-            transfer.removeHeader("If-Modified-Since");
-        }
-        transfer._cache_intent = .none;
+        transfer.dropCacheIntent();
 
         // resolve the redirect target.
         const url: [:0]const u8 = blk: {
@@ -4333,9 +4369,17 @@ pub const Transfer = struct {
             // an auth challenge (e.g. a JSON API with session auth).
             transfer._auth_challenge = null;
         }
+
+        // The realm points into the connection's headers, and the connection
+        // goes back to the pool when the transfer is parked: keep a copy.
+        if (transfer._auth_challenge) |*challenge| {
+            if (challenge.realm) |realm| {
+                challenge.realm = transfer.arena.allocator().dupe(u8, realm) catch null;
+            }
+        }
     }
 
-    pub fn updateCredentials(self: *Transfer, userpwd: [:0]const u8) void {
+    fn updateCredentials(self: *Transfer, userpwd: [:0]const u8) void {
         // Only an auth-stage pause takes credentials, and it always has a
         // challenge. Without one there's no telling which slot is safe, so
         // keep nothing.
@@ -4401,6 +4445,15 @@ pub const Transfer = struct {
             headers.appendAssumeCapacity(.{ .name = "cookie", .value = c });
         }
         return headers.items;
+    }
+
+    fn dropCacheIntent(self: *Transfer) void {
+        if (self._cache_intent == .revalidate) {
+            self._cache_intent.revalidate.data.deinit(self.client.allocator);
+            self.removeHeader("If-None-Match");
+            self.removeHeader("If-Modified-Since");
+        }
+        self._cache_intent = .none;
     }
 
     fn removeHeader(self: *Transfer, name: []const u8) void {
@@ -4523,7 +4576,7 @@ pub const Transfer = struct {
     // abortAuthChallenge is called when an auth challenge interception is
     // abort. We don't call self.releaseConn here b/c it has been done
     // before interception process.
-    pub fn abortAuthChallenge(self: *Transfer) void {
+    fn abortAuthChallenge(self: *Transfer) void {
         if (comptime lp.IS_DEBUG) {
             log.debug(.http, "abort auth transfer", .{ .intercepted = self.client.intercepted });
         }
@@ -5179,6 +5232,12 @@ pub const ScriptCache = struct {
     // existing cached script bytes. When null, ScriptManagerBase will
     // potentially create it and then use `key` to update the database
     bytes: ?[]const u8,
+
+    // The `muted` (muted errors) the bytes were compiled with. V8 ignores the
+    // ScriptOrigin's muted flag when it consumes a code cache and keeps the
+    // one baked into the bytes, so a classic script whose muted differs must
+    // not consume them. Meaningless when bytes is null.
+    muted: bool = false,
 };
 
 // Non-network URL schemes whose response is synthesized in-process rather than
@@ -5289,7 +5348,7 @@ test "HttpClient: allowDuringSyncWait allows ping/close/disconnect" {
 
     var ping_msg = Inbox.Message{
         .arena = test_arena,
-        .payload = .{ .ping = "" },
+        .payload = .{ .ping = .{ .link = undefined, .body = "" } },
     };
     try testing.expect(allowDuringSyncWait(&ping_msg));
 
@@ -5329,6 +5388,7 @@ test "HttpClient: allowDuringSyncWait allows only Fetch interception CDP methods
             .payload = .{ .cdp = .{
                 .raw = &raw_buf,
                 .input = .{ .method = method },
+                .link = undefined,
             } },
         };
         try testing.expect(allowDuringSyncWait(&msg));
@@ -5354,6 +5414,7 @@ test "HttpClient: allowDuringSyncWait denies non-Fetch CDP methods" {
             .payload = .{ .cdp = .{
                 .raw = &raw_buf,
                 .input = .{ .method = method },
+                .link = undefined,
             } },
         };
         try testing.expect(!allowDuringSyncWait(&msg));
@@ -5371,6 +5432,7 @@ test "HttpClient: allowDuringSyncWait allows only the BiDi interception methods"
         .{ "network.failRequest", true },
         .{ "network.provideResponse", true },
         .{ "network.continueResponse", true },
+        .{ "network.continueWithAuth", true },
         .{ "network.addIntercept", false },
         .{ "script.evaluate", false },
         .{ null, false },
@@ -5396,6 +5458,8 @@ test "HttpClient: isSyncWaitInterrupt matches teardown methods, close and discon
     defer test_arena.release();
 
     var raw_buf: [16]u8 = undefined;
+    // only its guest flag is read
+    var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
 
     inline for ([_][]const u8{
         "Target.closeTarget",
@@ -5407,9 +5471,14 @@ test "HttpClient: isSyncWaitInterrupt matches teardown methods, close and discon
             .payload = .{ .cdp = .{
                 .raw = &raw_buf,
                 .input = .{ .method = method },
+                .link = &link,
             } },
         };
+        link.guest = false;
         try testing.expect(isSyncWaitInterrupt(&msg));
+        // a guest's is refused, so it doesn't interrupt
+        link.guest = true;
+        try testing.expect(isSyncWaitInterrupt(&msg) == false);
     }
 
     var close_msg = Inbox.Message{ .arena = test_arena, .payload = .close };
@@ -5461,7 +5530,7 @@ test "HttpClient: isSyncWaitInterrupt ignores ping and non-teardown CDP methods"
     const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
     defer test_arena.release();
 
-    var ping_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .ping = "" } };
+    var ping_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .ping = .{ .link = undefined, .body = "" } } };
     try testing.expect(!isSyncWaitInterrupt(&ping_msg));
 
     var raw_buf: [16]u8 = undefined;
@@ -5477,6 +5546,7 @@ test "HttpClient: isSyncWaitInterrupt ignores ping and non-teardown CDP methods"
             .payload = .{ .cdp = .{
                 .raw = &raw_buf,
                 .input = .{ .method = method },
+                .link = undefined,
             } },
         };
         try testing.expect(!isSyncWaitInterrupt(&msg));
@@ -7199,7 +7269,7 @@ test "HttpClient: encodedDataLength of an early-stopped partial fetch is the byt
 
 test "HttpClient: encodedDataLength of a cache hit is the stored body, of a revalidation the 304's bytes" {
     const client = &testing.test_browser.http_client;
-    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) } };
+    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0, false) } };
     defer cache.deinit();
     const previous = client.cache;
     client.cache = &cache;
@@ -7221,8 +7291,8 @@ test "HttpClient: privatecache caches Set-Cookie responses" {
 
     inline for (.{ .{ false, "skip" }, .{ true, "strip" } }) |mode| {
         var cache: Cache = .{
-            .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) },
-            .set_cookie = mode[0],
+            .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0, mode[0]) },
+            .private_cache = mode[0],
         };
         defer cache.deinit();
         client.cache = &cache;
@@ -7236,7 +7306,7 @@ test "HttpClient: a cors-mode fetch is blocked even when the response is a cache
     const previous = client.cache;
     defer client.cache = previous;
 
-    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) } };
+    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0, false) } };
     defer cache.deinit();
     client.cache = &cache;
 
@@ -7248,7 +7318,7 @@ test "HttpClient: a Range request and a URL with userinfo skip the cache" {
     defer pool.deinit();
     var client: Client = undefined;
     initTestClient(&client, &pool);
-    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) } };
+    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0, false) } };
     defer cache.deinit();
     client.cache = &cache;
 
@@ -7275,7 +7345,7 @@ test "HttpClient: Vary sees the jar's cookies" {
     defer pool.deinit();
     var client: Client = undefined;
     initTestClient(&client, &pool);
-    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) } };
+    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0, false) } };
     defer cache.deinit();
     client.cache = &cache;
 

@@ -21,7 +21,7 @@ const lp = @import("lightpanda");
 
 const string = @import("../../string.zig");
 
-const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const js = @import("js.zig");
 const bridge = @import("bridge.zig");
@@ -182,14 +182,8 @@ pub fn compileFunction(
 }
 
 pub fn compileAndRun(self: *const Local, src: []const u8, name: ?[]const u8) !js.Value {
-    const script = try self.compile(src, name);
-    return script.run();
-}
-
-// Compile `src` into a context-bound Script
-pub fn compile(self: *const Local, src: []const u8, name: ?[]const u8) !js.Script {
-    const result = try self.compileWithCache(src, name, .{}, null);
-    return result.script;
+    const result = try self.compile(src, name, .{});
+    return result.script.run();
 }
 
 // Where a script's source starts in the resource `name`, e.g. an inline script
@@ -209,9 +203,22 @@ const CompileResult = struct {
     cache_rejected: bool,
 };
 
-// Like compile, but takes an optional cached_data which is a previously
-// compiled and serialized script (see Script.Unbound.createCodeCache)
-pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, position: SourcePosition, cached_data: ?[]const u8) !CompileResult {
+// Options for compile. `cached_data` is a previously compiled and
+// serialized script (see Script.Unbound.createCodeCache). `muted` marks the
+// script's origin as opaque (HTML's "muted errors" flag,
+// https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors): V8
+// tags every function compiled from it, including closures that escape to
+// run later (timers, event listeners), so an exception thrown from any of
+// them reports through Message.IsOpaque() rather than just at this call site.
+pub const CompileOptions = struct {
+    position: SourcePosition = .{},
+    cached_data: ?[]const u8 = null,
+    muted: bool = false,
+};
+
+// Compile `src` into a context-bound Script, optionally from cached_data
+// and/or with a muted origin — see CompileOptions.
+pub fn compile(self: *const Local, src: []const u8, name: ?[]const u8, options: CompileOptions) !CompileResult {
     const script_name = try self.isolate.initStringHandle(name orelse "anonymous");
     const script_source = try self.isolate.initStringHandle(src);
 
@@ -220,12 +227,12 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
     v8.v8__ScriptOrigin__CONSTRUCT2(
         &origin,
         script_name,
-        std.math.lossyCast(c_int, position.line),
-        std.math.lossyCast(c_int, position.column),
+        std.math.lossyCast(c_int, options.position.line),
+        std.math.lossyCast(c_int, options.position.column),
         false, // resource_is_shared_cross_origin
         -1, // script_id
         null, // source_map_url
-        false, // resource_is_opaque
+        options.muted, // resource_is_opaque
         false, // is_wasm
         false, // is_module
         null, // host_defined_options
@@ -233,7 +240,7 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
 
     // The Source takes ownership of the CachedData pointer (it holds it in a
     // unique_ptr), so we must not delete it ourselves — Source__DESTRUCT does.
-    const cached: ?*v8.ScriptCompilerCachedData = if (cached_data) |bytes|
+    const cached: ?*v8.ScriptCompilerCachedData = if (options.cached_data) |bytes|
         v8.v8__ScriptCompiler__CachedData__NEW(bytes.ptr, @intCast(bytes.len))
     else
         null;
@@ -243,13 +250,13 @@ pub fn compileWithCache(self: *const Local, src: []const u8, name: ?[]const u8, 
     v8.v8__ScriptCompiler__Source__CONSTRUCT2(script_source, &origin, cached, &script_comp_source);
     defer v8.v8__ScriptCompiler__Source__DESTRUCT(&script_comp_source);
 
-    const options: v8.CompileOptions = if (cached != null) v8.kConsumeCodeCache else v8.kNoCompileOptions;
+    const compile_options: v8.CompileOptions = if (cached != null) v8.kConsumeCodeCache else v8.kNoCompileOptions;
 
     // Compile the script
     const v8_script = v8.v8__ScriptCompiler__Compile(
         self.handle,
         &script_comp_source,
-        options,
+        compile_options,
         v8.kNoCacheNoReason,
     ) orelse return error.CompilationError;
 
@@ -1306,7 +1313,7 @@ const Resolved = struct {
         ptr_id: usize,
         acquire_ref: *const fn (ptr_id: usize) void,
         release_ref: *const fn (handle: ?*const v8.WeakCallbackInfo) callconv(.c) void,
-        release_ref_from_zig: *const fn (ptr_id: usize, page: *Page) void,
+        release_ref_from_zig: *const fn (ptr_id: usize, group: *PageGroup) void,
     };
 };
 // Walks value's _type chain down to the most specific type (see Resolved) and
@@ -1524,23 +1531,22 @@ noinline fn wrapNew(self: *const Local, js_obj_handle: ?*const v8.Object, resolv
     if (resolved.finalizer) |finalizer| {
         const finalizer_ptr_id = finalizer.ptr_id;
 
-        const page = ctx.page;
-        const session = page.session;
-        const finalizer_gop = try page.finalizer_callbacks.getOrPut(page.arena, finalizer_ptr_id);
+        const group = ctx.page.group;
+        const finalizer_gop = try group.finalizer_callbacks.getOrPut(group.arena, finalizer_ptr_id);
         if (finalizer_gop.found_existing == false) {
             // This is the first context (and very likely only one) to
             // see this Zig instance. We need to create the FinalizerCallback
-            // so that we can cleanup on Page teardown if v8 doesn't finalize.
-            errdefer _ = page.finalizer_callbacks.remove(finalizer_ptr_id);
+            // so that we can cleanup on PageGroup teardown if v8 doesn't finalize.
+            errdefer _ = group.finalizer_callbacks.remove(finalizer_ptr_id);
             finalizer.acquire_ref(finalizer_ptr_id);
             finalizer_gop.value_ptr.* = createFinalizerCallback(identity_key, finalizer_ptr_id, finalizer.release_ref_from_zig);
         }
         const fc = finalizer_gop.value_ptr;
-        const browser = session.browser;
+        const browser = group.session.browser;
         const identity_finalizer = try browser.fc_identity_pool.create(browser.allocator);
         identity_finalizer.* = .{
             .browser = browser,
-            .page = page,
+            .group = group,
             .identity = ctx.identity,
             .finalizer_ptr_id = finalizer_ptr_id,
             .identity_key = identity_key,
@@ -1580,14 +1586,14 @@ fn resolveT(comptime T: type, value: *T) Resolved {
 
                     // If done, the owning scope (page / isolated world) was already
                     // torn down: its identity.deinit() reset our Global and the FC
-                    // was already released. The page, identity_map and finalizer_ptr_id
-                    // are all stale (the Page may even be reused by a later Session),
+                    // was already released. The group, identity_map and finalizer_ptr_id
+                    // are all stale (the memory may even be reused by a later Session),
                     // so we must not dereference them — just free ourselves (defer).
                     if (identity_finalizer.done) {
                         return;
                     }
 
-                    const page = identity_finalizer.page;
+                    const group = identity_finalizer.group;
                     const identity_key = identity_finalizer.identity_key;
 
                     // Clean up the identity map entry: the object is being collected,
@@ -1598,7 +1604,7 @@ fn resolveT(comptime T: type, value: *T) Resolved {
                     }
 
                     const finalizer_ptr_id = identity_finalizer.finalizer_ptr_id;
-                    const fc = page.finalizer_callbacks.getPtr(finalizer_ptr_id) orelse return;
+                    const fc = group.finalizer_callbacks.getPtr(finalizer_ptr_id) orelse return;
 
                     {
                         // Unlink this identity from the FC's intrusive list
@@ -1626,13 +1632,13 @@ fn resolveT(comptime T: type, value: *T) Resolved {
                     if (fc.identity_count == 0) {
                         // Last identity - clean up the FC.
                         // Remove from map before releaseRef to prevent address reuse issues.
-                        _ = page.finalizer_callbacks.remove(finalizer_ptr_id);
-                        FT.releaseRef(@ptrFromInt(finalizer_ptr_id), page);
+                        _ = group.finalizer_callbacks.remove(finalizer_ptr_id);
+                        FT.releaseRef(@ptrFromInt(finalizer_ptr_id), group);
                     }
                 }
 
-                fn releaseRefFromZig(ptr_id: usize, page: *Page) void {
-                    FT.releaseRef(@ptrFromInt(ptr_id), page);
+                fn releaseRefFromZig(ptr_id: usize, group: *PageGroup) void {
+                    FT.releaseRef(@ptrFromInt(ptr_id), group);
                 }
             };
             break :blk .{
@@ -1787,7 +1793,7 @@ fn createFinalizerCallback(
     // The most specific value where finalizers are defined
     // What actually gets acquired / released / deinit
     finalizer_ptr_id: usize,
-    release_ref: *const fn (ptr_id: usize, page: *Page) void,
+    release_ref: *const fn (ptr_id: usize, group: *PageGroup) void,
 ) FinalizerCallback {
     return .{
         .release_ref = release_ref,

@@ -176,7 +176,7 @@ fn enable(cmd: *CDP.Command) !void {
         maxPostDataSize: ?u32 = null,
     };
     const params = (try cmd.params(Params)) orelse Params{};
-    const target = try cmd.target();
+    const attached = cmd.attachedSession() orelse return cmd.sendResult(null, .{});
 
     var limits: BufferLimits = .{};
     if (params.maxTotalBufferSize) |max| {
@@ -189,13 +189,14 @@ fn enable(cmd: *CDP.Command) !void {
         // 0 is Chrome's "no limit".
         limits.post_data = if (max == 0) std.math.maxInt(usize) else max;
     }
-    try target.networkEnable(limits);
+    try attached.target.networkEnable(attached, limits);
     return cmd.sendResult(null, .{});
 }
 
 fn disable(cmd: *CDP.Command) !void {
-    const target = try cmd.target();
-    target.networkDisable();
+    if (cmd.attachedSession()) |attached| {
+        attached.target.networkDisable(attached);
+    }
     return cmd.sendResult(null, .{});
 }
 
@@ -427,7 +428,7 @@ fn getResponseBody(cmd: *CDP.Command) !void {
         .utf8 => null,
         .decode => |handle| handle,
         .html_undeclared => blk: {
-            const info = html5ever.EncodingInfo.forLabel(Mime.prescanCharset(raw)) orelse break :blk null;
+            const info = html5ever.EncodingInfo.forLabel(Mime.metaCharset(raw)) orelse break :blk null;
             // A UTF-16 <meta> means UTF-8 (it was read as ASCII).
             if (info.isUtf8() or info.isUtf16() or std.mem.eql(u8, info.name(), "replacement")) {
                 break :blk null;
@@ -492,9 +493,11 @@ fn getRequestPostData(cmd: *CDP.Command) !void {
 
 pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail) !void {
     // It's possible that the request failed because we aborted when the client
-    // sent Target.closeTarget. In that case, target.session_id will be cleared
+    // sent Target.closeTarget. In that case, the target's sessions are detached
     // already, and we can skip sending these messages to the client.
-    const session_id = target.session_id orelse return;
+    if (!target.enabled(.network)) {
+        return;
+    }
 
     // Isn't possible to do a network request within a Browser (which our
     // notification is tied to), without a frame.
@@ -504,7 +507,7 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
     const canceled = msg.err == error.TransferCanceled;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try target.cdp.sendEvent("Network.loadingFailed", .{
+    target.emit(.network, "Network.loadingFailed", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         // Seems to be what chrome answers with. I assume it depends on the type of error?
@@ -512,14 +515,10 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
         .errorText = errorText(msg.err),
         .canceled = canceled,
         .blockedReason = msg.blocked_reason,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notification.RequestStart) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = target.session_id orelse return;
-
     const transfer = msg.transfer;
     const req = &transfer.req;
     const frame_id = req.document_frame_id orelse req.frame_id;
@@ -533,7 +532,7 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
     }
 
     // We're missing a bunch of fields, but, for now, this eems like enough
-    try target.cdp.sendEvent("Network.requestWillBeSent", .{
+    target.emit(.network, "Network.requestWillBeSent", .{
         .frameId = &id.toFrameId(frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -549,19 +548,15 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
         .hasUserGesture = false,
         .timestamp = lp.datetime.timestamp(.boot),
         .wallTime = lp.datetime.timestamp(.real),
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const Notification.ResponseHeaderDone) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = target.session_id orelse return;
-
     const transfer = msg.transfer;
     const req = &transfer.req;
 
     // We're missing a bunch of fields, but, for now, this seems like enough
-    try target.cdp.sendEvent("Network.responseReceived", .{
+    target.emit(.network, "Network.responseReceived", .{
         .frameId = &id.toFrameId(req.document_frame_id orelse req.frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
@@ -569,27 +564,23 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
         .type = req.resource_type.string(),
         .response = ResponseWriter.init(arena, msg.transfer),
         .hasExtraInfo = false, // TODO change after adding Network.responseReceivedExtraInfo
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone) !void {
-    // detachTarget could be called, in which case, we still have a frame doing
-    // things, but no session.
-    const session_id = target.session_id orelse return;
-    try target.cdp.sendEvent("Network.loadingFinished", .{
+    target.emit(.network, "Network.loadingFinished", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.timestamp(.boot),
         .encodedDataLength = msg.encoded_data_length,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn httpServedFromCache(target: *CDP.Target, msg: *const Notification.RequestServedFromCache) !void {
-    const session_id = target.session_id orelse return;
     const transfer = msg.transfer;
 
-    try target.cdp.sendEvent("Network.requestServedFromCache", .{
+    target.emit(.network, "Network.requestServedFromCache", .{
         .requestId = &id.toRequestId(transfer),
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub const RequestWriter = struct {
@@ -673,7 +664,7 @@ pub const RequestWriter = struct {
             }
             if (try transfer.getCookieString(transfer.arena.allocator())) |cookies| {
                 try jws.objectField("Cookie");
-                try jws.write(cookies[0 .. cookies.len - 1]);
+                try jws.write(cookies);
             }
             try jws.endObject();
         }
@@ -812,7 +803,7 @@ fn initialPriority(resource_type: HttpClient.Request.ResourceType) []const u8 {
     return switch (resource_type) {
         .document, .stylesheet, .download => "VeryHigh",
         .script, .worker, .xhr, .fetch, .eventsource => "High",
-        .image, .text_track => "Low",
+        .image, .audio, .video, .text_track => "Low",
         .beacon => "VeryLow",
     };
 }
@@ -886,7 +877,7 @@ test "cdp.network setExtraHTTPHeaders" {
         .params = .{ .headers = .{ .food = "bars" } },
     });
 
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
 }
 
@@ -927,7 +918,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
         .params = .{ .headers = .{ .@"User-Agent" = "Mozilla/5.0" } },
     });
 
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
 }
 
@@ -943,7 +934,7 @@ test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {
         .params = .{ .headers = .{ .@"User-Agent" = "CustomBot/2.0" } },
     });
 
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
 }
 
@@ -964,7 +955,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent smuggled via 
         .params = .{ .headers = .{ .@"User-Agent:Mozilla/5.0 (X" = "Y)" } },
     });
 
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
 }
 
@@ -1697,11 +1688,18 @@ test "cdp.Network: getResponseBody decodes a text body from its charset" {
 }
 
 test "cdp.Network: getResponseBody decodes a document like the frame does" {
+    const late_meta_raw = @embedFile("../../../browser/tests/page/encoding/late_meta.html");
+    const late_meta = comptime late_meta_raw[0..std.mem.indexOf(u8, late_meta_raw, "<meta").?] ++
+        "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1251\">\n" ++
+        "<title>\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}</title>\n</head>\n" ++
+        "<body><div id=\"test\">\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{43c}\u{438}\u{440}</div></body>\n</html>\n";
     const cases = [_]struct { file: []const u8, body: []const u8, base64: bool }{
         // The Content-Type charset.
         .{ .file = "content_type.GB2312.html", .body = "<html>\n<head></head>\n<body><div id=\"test\">\u{4e2d}\u{6587}</div></body>\n</html>\n", .base64 = false },
         // No charset in the Content-Type: the <meta>.
         .{ .file = "shift_jis.html", .body = "<html>\n<head><meta charset=\"shift_jis\"></head>\n<body><div id=\"test\">\u{65e5}\u{672c}\u{8a9e}</div></body>\n</html>\n", .base64 = false },
+        // A <meta> past the first 1024 bytes, still in the head.
+        .{ .file = "late_meta.html", .body = late_meta, .base64 = false },
         // A BOM wins over the Content-Type charset.
         .{ .file = "utf8_bom.GB2312.html", .body = "<html>\n<head></head>\n<body><div id=\"test\">\u{4e2d}\u{6587} caf\u{e9}</div></body>\n</html>\n", .base64 = false },
         .{ .file = "utf16le_bom.html", .body = "<html>\n<head><title>Caf\u{e9}</title></head>\n<body><div id=\"test\">\u{4e2d}\u{6587} na\u{ef}ve</div></body>\n</html>\n", .base64 = false },
@@ -2133,10 +2131,9 @@ test "cdp.Network: worker requests emit network events" {
     defer ctx.deinit();
 
     const cdp = ctx.cdp();
-    _ = try cdp.createBrowserContext();
-    var bc = cdp.browser_context.?;
+    const bc = try cdp.createBrowserContext();
     bc.id = "BID-NW";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-NW");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-NW", &bc.cdp.link);
     (try testing.firstTarget(bc)).target_id = "TID-NW-0000000".*;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
@@ -2186,4 +2183,86 @@ test "cdp.Network: worker requests emit network events" {
         .type = "Fetch",
         .request = .{ .url = api_url },
     }, .{ .session_id = "SID-NW" });
+}
+
+test "cdp.Network: events go to each session that enabled Network" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
+
+    // Only the second session enables Network.
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
+    var from = try navigateForNetwork(&ctx, target, 2, "?aux");
+    try testing.expectEqual(3, (try sessionNetworkEvents(&ctx, from, "SID-AUX")).len);
+    try testing.expectEqual(0, (try sessionNetworkEvents(&ctx, from, "SID-NS")).len);
+
+    // Both enable it: each gets its own copy.
+    try ctx.processMessage(.{ .id = 3, .method = "Network.enable", .sessionId = "SID-NS" });
+    from = try navigateForNetwork(&ctx, target, 4, "?both");
+    const aux = try sessionNetworkEvents(&ctx, from, "SID-AUX");
+    try testing.expectEqual(3, aux.len);
+    const primary = try sessionNetworkEvents(&ctx, from, "SID-NS");
+    try testing.expectEqual(aux.len, primary.len);
+    for (aux, primary) |a, p| {
+        try testing.expectEqualSlices(u8, a, p);
+    }
+
+    // The first disables it: the second keeps its events and the bodies.
+    try ctx.processMessage(.{ .id = 5, .method = "Network.disable", .sessionId = "SID-NS" });
+    from = try navigateForNetwork(&ctx, target, 6, "?disabled");
+    const events = try sessionNetworkEvents(&ctx, from, "SID-AUX");
+    try testing.expectEqual(3, events.len);
+    try testing.expectEqual(0, (try sessionNetworkEvents(&ctx, from, "SID-NS")).len);
+
+    const request_id = events[0][std.mem.findScalar(u8, events[0], ' ').? + 1 ..];
+    try ctx.processMessage(.{ .id = 7, .method = "Network.getResponseBody", .sessionId = "SID-AUX", .params = .{ .requestId = request_id } });
+    try ctx.expectSentResult(.{ .body = "<p>1</p> <p>2</p>\n", .base64Encoded = false }, .{ .id = 7, .session_id = "SID-AUX" });
+}
+
+test "cdp.Network: a session that never enabled Network gets no events" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NS", .session_id = "SID-NS", .url = "cdp/dom1.html" });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable", .sessionId = "SID-AUX" });
+    try ctx.processMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AUX" } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+
+    const from = try navigateForNetwork(&ctx, target, 3, "?detached");
+    try testing.expectEqual(0, (try sessionNetworkEvents(&ctx, from, "SID-NS")).len);
+}
+
+// Navigates the target to cdp/dom1.html plus `query` from its first session.
+// Returns the index of the first message received after the command.
+fn navigateForNetwork(ctx: *testing.TestContext, target: *CDP.Target, msg_id: usize, comptime query: []const u8) !usize {
+    var from: usize = 0;
+    while (try ctx.getSentMessage(from)) |_| : (from += 1) {}
+    try ctx.processMessage(.{ .id = msg_id, .method = "Page.navigate", .sessionId = target.session_id.?, .params = .{
+        .url = "http://127.0.0.1:9582/src/browser/tests/cdp/dom1.html" ++ query,
+    } });
+    var runner = target.session.runner(.{});
+    try runner.waitForFrame(target.frame_id.?, 2000, .{ .until = .done });
+    return from;
+}
+
+// The Network events received on `session_id` from message `from` on, as
+// "method requestId".
+fn sessionNetworkEvents(ctx: *testing.TestContext, from: usize, session_id: []const u8) ![]const []const u8 {
+    var events: std.ArrayList([]const u8) = .empty;
+    var i = from;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        const method = msg.object.get("method") orelse continue;
+        if (!std.mem.startsWith(u8, method.string, "Network.")) continue;
+        const sid = msg.object.get("sessionId") orelse continue;
+        if (!std.mem.eql(u8, sid.string, session_id)) continue;
+        const request_id = msg.object.get("params").?.object.get("requestId").?.string;
+        try events.append(testing.arena_allocator, try std.fmt.allocPrint(testing.arena_allocator, "{s} {s}", .{ method.string, request_id }));
+    }
+    return events.items;
 }

@@ -23,6 +23,7 @@ const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const Factory = @import("../../Factory.zig");
 const StyleManager = @import("../../StyleManager.zig");
+const text_measure = @import("../../text_measure.zig");
 
 const Node = @import("../Node.zig");
 const Window = @import("../Window.zig");
@@ -360,11 +361,18 @@ pub fn getRenderedText(self: *HtmlElement, writer: *std.Io.Writer, frame: *Frame
     // An element that isn't being rendered returns its text content
     const owner = el.ownerFrame(frame) orelse return self.asNode().getTextContent(writer);
     const style_manager = &owner._style_manager;
-    if (self.asNode().isConnected() == false or style_manager.isHidden(el, .{})) {
+    if (self.asNode().isConnected() == false) {
+        return self.asNode().getTextContent(writer);
+    }
+    if (style_manager.contentSkip(el) != .no) {
+        // content-visibility's skipped contents are rendered but not shown.
+        return;
+    }
+    if (style_manager.isHidden(el, .{})) {
         return self.asNode().getTextContent(writer);
     }
 
-    switch (innerTextDisplay(self, style_manager.usedBox(el, false).display, mode)) {
+    switch (innerTextDisplay(self, style_manager.usedBox(el), mode)) {
         .skip, .replaced, .replaced_block => return,
         else => {},
     }
@@ -374,9 +382,8 @@ pub fn getRenderedText(self: *HtmlElement, writer: *std.Io.Writer, frame: *Frame
         .mode = mode,
         .scratch = .init(frame.local_arena),
         .style_manager = style_manager,
-        .preserve = !style_manager.whiteSpace(el).collapse,
+        .white_space = style_manager.whiteSpace(el),
         .transform = style_manager.textTransform(el),
-        .in_flex_or_grid = style_manager.blockifiesChildren(el),
     };
     defer state.scratch.deinit();
     try self.collectInnerText(&state, false);
@@ -448,15 +455,7 @@ pub fn click(self: *HtmlElement, frame: *Frame) !void {
         .pointerId = -1,
     }, frame)).asEvent();
 
-    if (!try frame._event_manager.dispatchCancelable(self.asEventTarget(), event)) {
-        // toggle the popover_target
-        const explicit: ?*Element = switch (self._type) {
-            .button => self.subtype(Button)._popover_target,
-            .input => self.subtype(Input)._popover_target,
-            else => null,
-        };
-        try popover.runInvokerActivation(self, explicit, frame);
-    }
+    try frame._event_manager.dispatch(self.asEventTarget(), event);
 }
 
 // TODO: Per spec, hidden is a tristate: true | false | "until-found".
@@ -742,8 +741,9 @@ const InnerTextState = struct {
     // Trim leading whitespace of the next text run.
     trim_left: bool = true,
 
-    // computed white-space keeps spaces (pre, pre-wrap, break-spaces)
-    preserve: bool = false,
+    // computed white-space: spaces kept (pre, pre-wrap, break-spaces), or
+    // only newlines (pre-line)
+    white_space: text_measure.WhiteSpace = .{},
 
     // text-transform of the element whose text is being written
     transform: TextTransform = .none,
@@ -756,9 +756,6 @@ const InnerTextState = struct {
     // preceded by a newline. Kept per table rather than per row group, so the
     // rows of <thead>, <tbody> and <tfoot> are separated from each other too.
     saw_row: bool = false,
-
-    // The children being walked are flex or grid items, which are blockified
-    in_flex_or_grid: bool = false,
 
     fn requireBreaks(self: *InnerTextState, n: u8) void {
         if (n > self.pending_breaks) {
@@ -800,6 +797,11 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState, row_group: bool)
     const el = self.asElement();
     const self_tag = el.getTag();
 
+    if (state.style_manager.contentSkip(el) == .contents) {
+        // content-visibility: hidden renders the box without its children
+        return;
+    }
+
     // special filtering type applied to children based on the tag
     const child_filter: ChildFilter = switch (self_tag) {
         .select => .select,
@@ -835,6 +837,18 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState, row_group: bool)
 
     var it = el.asNode().childrenIterator();
     while (it.next()) |child| {
+        // A shadow host's child renders only through the slot it's assigned
+        // to, and only if that slot is rendered. A slot's fallback renders
+        // only when nothing is assigned to it.
+        if (child.isOutsideFlatTree()) {
+            continue;
+        }
+        if (el._flags.shadow_host) {
+            const slot = child.assignedSlot(state.style_manager.frame).?;
+            if (state.style_manager.isHidden(slot.asElement(), .{})) {
+                continue;
+            }
+        }
         switch (child._type) {
             .element => {
                 const e = child.subtype(Node.Element);
@@ -885,8 +899,7 @@ fn handleChildElement(
     // visibility of el.parent doesn't matter. So we only care about visibility
     // on the element itself and then on each child. This is much simpler too.
     const el = he.asElement();
-    const box = state.style_manager.usedBox(el, state.in_flex_or_grid);
-    const used = box.display;
+    const used = state.style_manager.usedBox(el);
     if (used == .none) {
         return;
     }
@@ -924,18 +937,11 @@ fn handleChildElement(
         state.transform = own_transform;
     }
 
-    // A display:contents element's children are its parent's items
-    const parent_in_flex_or_grid = state.in_flex_or_grid;
-    defer state.in_flex_or_grid = parent_in_flex_or_grid;
-    if (used != .contents) {
-        state.in_flex_or_grid = box.blockifies_children;
-    }
-
     // just like text-transform, white-space also inherits
-    const parent_preserve = state.preserve;
-    defer state.preserve = parent_preserve;
-    if (state.style_manager.ownKeepsSpaces(el)) |keeps| {
-        state.preserve = keeps;
+    const parent_white_space = state.white_space;
+    defer state.white_space = parent_white_space;
+    if (state.style_manager.ownWhiteSpace(el)) |white_space| {
+        state.white_space = white_space;
     }
 
     switch (display) {
@@ -1038,7 +1044,7 @@ fn writeRenderedText(c: *Node.CData, state: *InnerTextState) !void {
     const writer = state.writer;
 
     const s = c.getData().str();
-    if (state.preserve) {
+    if (state.white_space.collapse == false) {
         if (s.len == 0) {
             return;
         }
@@ -1067,6 +1073,10 @@ fn writeRenderedText(c: *Node.CData, state: *InnerTextState) !void {
         return;
     }
 
+    if (state.white_space.newlines) {
+        return writePreLine(s, state);
+    }
+
     if (isAllAsciiWhitespace(s)) {
         state.pre_w = state.wrote_any and state.trim_left == false;
         state.in_word = false;
@@ -1083,6 +1093,46 @@ fn writeRenderedText(c: *Node.CData, state: *InnerTextState) !void {
     state.trim_left = state.pre_w;
     // A trailing space is pending, so the word has ended.
     state.in_word = state.pre_w == false and endsInWord(s, state.in_word);
+}
+
+// white-space: pre-line. Spaces and tabs collapse to one space, a newline is
+// kept, and the spaces on either side of it are removed (CSS Text §4.1.2).
+fn writePreLine(s: []const u8, state: *InnerTextState) !void {
+    const writer = state.writer;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (ch == '\n' or ch == '\r') {
+            if (ch == '\r' and i + 1 < s.len and s[i + 1] == '\n') {
+                i += 1;
+            }
+            try state.flushBreaks();
+            try writer.writeByte('\n');
+            state.wrote_any = true;
+            state.pre_w = false;
+            state.trim_left = true;
+            state.in_word = false;
+        } else if (std.ascii.isWhitespace(ch)) {
+            if (state.wrote_any and state.trim_left == false) {
+                state.pre_w = true;
+            }
+            state.in_word = false;
+        } else {
+            const start = i;
+            while (i + 1 < s.len and !std.ascii.isWhitespace(s[i + 1])) : (i += 1) {}
+            const word = s[start .. i + 1];
+            try state.flushBreaks();
+            if (state.pre_w) {
+                try writer.writeByte(' ');
+                state.in_word = false;
+            }
+            try writer.writeAll(word);
+            state.wrote_any = true;
+            state.pre_w = false;
+            state.trim_left = false;
+            state.in_word = endsInWord(word, state.in_word);
+        }
+    }
 }
 
 // Maps `text` in place. For `capitalize`, `in_word_before` says whether the
@@ -1442,4 +1492,7 @@ test "WebApi: HTMLElement.props" {
 }
 test "WebApi: HTMLElement.contenteditable" {
     try testing.htmlRunner("element/html/contenteditable.html", .{});
+}
+test "WebApi: HTMLElement.empty_url_reflect" {
+    try testing.htmlRunner("element/html/empty_url_reflect.html", .{});
 }

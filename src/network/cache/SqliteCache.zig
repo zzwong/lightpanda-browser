@@ -19,7 +19,7 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 
-const Pool = @import("../../storage/sqlite/Pool.zig");
+const PoolMod = @import("../../storage/sqlite/Pool.zig");
 const Sqlite = @import("../../storage/sqlite/Sqlite.zig");
 
 const Http = @import("../http.zig");
@@ -39,16 +39,18 @@ pub const SqliteCache = @This();
 pool: Pool,
 allocator: std.mem.Allocator,
 entry_limit: u32,
+privatecache: bool,
 
 // When the schema changes, change this value, and the DB will be deleted and
 // re-created with the schema
-const schema_version = 3;
+const schema_version = 5;
 
 // body stays last so that reading columns before it hopefully doesn't visit
 // overflow pages.
 const schema = [_][:0]const u8{
     \\ create table cache (
     \\      url               text not null primary key,
+    \\      private           integer not null,
     \\      status            integer not null,
     \\      stored_at         integer not null,
     \\      age_at_store      integer not null,
@@ -60,6 +62,7 @@ const schema = [_][:0]const u8{
     \\      vary_headers      blob not null,
     \\      headers           blob not null,
     \\      script_cache      blob,
+    \\      script_cache_muted integer not null default 0,
     \\      body              blob not null
     \\ ) strict
     ,
@@ -75,6 +78,59 @@ const purge_expired_sql =
     \\ where etag is null and last_modified is null
     \\     and stored_at + max_age - age_at_store <= $1
 ;
+
+const evict_overflow_sql =
+    \\ delete from cache
+    \\ where rowid in (
+    \\     select rowid from cache
+    \\     order by stored_at desc
+    \\     limit -1 offset $1
+    \\ )
+;
+
+const select_sql =
+    \\ select status, stored_at, age_at_store, max_age, must_revalidate,
+    \\     content_type, etag, last_modified, vary_headers, headers,
+    \\     script_cache, script_cache_muted, body
+    \\ from cache where url = $1 and (private = 0 or $2)
+;
+
+const insert_sql =
+    \\ insert or replace into cache
+    \\     (url, private, status, stored_at, age_at_store, max_age, must_revalidate,
+    \\     content_type, etag, last_modified, vary_headers, headers, body)
+    \\ values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+;
+
+const put_script_cache_sql = "update cache set script_cache = $1, script_cache_muted = $2 where url = $3 and body = $4";
+const delete_sql = "delete from cache where url = $1";
+const keep_stored_headers_sql = "select headers from cache where url = $1 and (private = 0 or $2)";
+const renew_update_sql =
+    \\ update cache
+    \\ set stored_at = $1,
+    \\     age_at_store = $2,
+    \\     max_age = coalesce($3, max_age),
+    \\     must_revalidate = coalesce($4, must_revalidate),
+    \\     content_type = coalesce($5, content_type),
+    \\     etag = coalesce($6, etag),
+    \\     last_modified = coalesce($7, last_modified),
+    \\     vary_headers = $8,
+    \\     headers = $9
+    \\ where url = $10
+;
+
+// Each name below is resolved to a per-connection array index at comptime,
+// so a prepared statement is reused without a hash lookup or an allocator.
+const Pool = PoolMod.Pool(.{
+    .purge_expired = purge_expired_sql,
+    .evict_overflow = evict_overflow_sql,
+    .select = select_sql,
+    .insert = insert_sql,
+    .put_script_cache = put_script_cache_sql,
+    .delete = delete_sql,
+    .keep_stored_headers = keep_stored_headers_sql,
+    .renew_update = renew_update_sql,
+});
 
 const SqliteCachePath = union(enum) {
     path: []const u8,
@@ -95,8 +151,8 @@ const SqliteCachePath = union(enum) {
 const db_name = "cache.db";
 const db_files = [_][]const u8{ db_name, db_name ++ "-wal", db_name ++ "-shm" };
 
-pub fn init(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u32) !SqliteCache {
-    return open(allocator, path, entry_limit) catch |err| {
+pub fn init(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u32, privatecache: bool) !SqliteCache {
+    return open(allocator, path, entry_limit, privatecache) catch |err| {
         const cache_dir = switch (path) {
             .path => |p| p,
             .memory => return err,
@@ -115,11 +171,11 @@ pub fn init(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u3
                 else => return delete_err,
             };
         }
-        return open(allocator, path, entry_limit);
+        return open(allocator, path, entry_limit, privatecache);
     };
 }
 
-fn open(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u32) !SqliteCache {
+fn open(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u32, privatecache: bool) !SqliteCache {
     var pool = switch (path) {
         .memory => try Pool.init(allocator, ":memory:"),
         .path => |cache_dir| blk: {
@@ -147,14 +203,23 @@ fn open(allocator: std.mem.Allocator, path: SqliteCachePath, entry_limit: u32) !
         const conn = try pool.acquire();
         defer pool.release(conn);
 
-        try conn.exec("pragma journal_mode=wal", .{});
-        try createSchema(conn);
+        try conn.raw().exec("pragma journal_mode=wal", .{});
+        try createSchema(conn.raw());
     }
 
-    var cache: SqliteCache = .{ .allocator = allocator, .pool = pool, .entry_limit = entry_limit };
+    var cache: SqliteCache = .{
+        .allocator = allocator,
+        .pool = pool,
+        .entry_limit = entry_limit,
+        .privatecache = privatecache,
+    };
     cache.maintenance(lp.datetime.timestamp(.real));
 
-    log.info(.cache, "sqlite cache initialized", .{ .path = path, .entry_limit = entry_limit, .version = schema_version });
+    log.info(.cache, "sqlite cache initialized", .{
+        .path = path,
+        .entry_limit = entry_limit,
+        .version = schema_version,
+    });
     return cache;
 }
 
@@ -188,13 +253,13 @@ pub fn deinit(self: *SqliteCache) void {
 
 /// Removes expired entries and enforces size limit.
 pub fn maintenance(self: *SqliteCache, now: u64) void {
-    const conn = self.pool.acquire() catch |err| {
+    var conn = self.pool.acquire() catch |err| {
         log.err(.cache, "sqlite acquire", .{ .err = err });
         return;
     };
     defer self.pool.release(conn);
 
-    conn.exec(purge_expired_sql, .{@as(i64, @intCast(now))}) catch |err| {
+    conn.exec(.purge_expired, .{@as(i64, @intCast(now))}) catch |err| {
         log.err(.cache, "purge expired", .{ .err = err });
     };
     const purged = conn.changes();
@@ -203,14 +268,7 @@ pub fn maintenance(self: *SqliteCache, now: u64) void {
         return;
     }
 
-    conn.exec(
-        \\ delete from cache
-        \\ where rowid in (
-        \\     select rowid from cache
-        \\     order by stored_at desc
-        \\     limit -1 offset $1
-        \\ )
-    , .{@as(i64, @intCast(self.entry_limit))}) catch |err| {
+    conn.exec(.evict_overflow, .{@as(i64, @intCast(self.entry_limit))}) catch |err| {
         log.err(.cache, "evict overflow", .{ .err = err });
     };
 
@@ -218,25 +276,26 @@ pub fn maintenance(self: *SqliteCache, now: u64) void {
 }
 
 pub fn get(self: *SqliteCache, arena: std.mem.Allocator, body_allocator: std.mem.Allocator, req: CacheGetRequest) !CacheGetResult {
-    const conn = try self.pool.acquire();
+    var conn = try self.pool.acquire();
     defer self.pool.release(conn);
 
-    return readEntry(conn, arena, body_allocator, req) catch |err| switch (err) {
+    return readEntry(&conn, arena, body_allocator, req, self.privatecache) catch |err| switch (err) {
         error.CorruptEntry => {
-            discardCorrupt(conn, req.url);
+            discardCorrupt(&conn, req.url);
             return .miss;
         },
         else => return err,
     };
 }
 
-fn readEntry(conn: Sqlite.Conn, arena: std.mem.Allocator, body_allocator: std.mem.Allocator, req: CacheGetRequest) !CacheGetResult {
-    var entry = try conn.row(
-        \\ select status, stored_at, age_at_store, max_age, must_revalidate,
-        \\     content_type, etag, last_modified, vary_headers, headers,
-        \\     script_cache, body
-        \\ from cache where url = $1
-    , .{req.url}) orelse {
+fn readEntry(
+    conn: *Pool.Conn,
+    arena: std.mem.Allocator,
+    body_allocator: std.mem.Allocator,
+    req: CacheGetRequest,
+    privatecache: bool,
+) !CacheGetResult {
+    const entry = try conn.row(.select, .{ req.url, privatecache }) orelse {
         log.debug(.cache, "miss", .{ .url = req.url, .reason = "missing" });
         return .miss;
     };
@@ -285,8 +344,9 @@ fn readEntry(conn: Sqlite.Conn, arena: std.mem.Allocator, body_allocator: std.me
         .etag = if (raw_etag) |v| try arena.dupe(u8, v) else null,
         .last_modified = if (raw_last_modified) |v| try arena.dupe(u8, v) else null,
         .script_cache = if (entry.get(?Blob, 10)) |b| try arena.dupe(u8, b.data) else null,
+        .script_cache_muted = entry.get(bool, 11),
         // Last, so nothing after it can fail and leak it.
-        .data = .{ .buffer = try body_allocator.dupe(u8, entry.get(Blob, 11).data) },
+        .data = .{ .buffer = try body_allocator.dupe(u8, entry.get(Blob, 12).data) },
     };
     return if (expired) .{ .revalidate = resp } else .{ .hit = resp };
 }
@@ -300,16 +360,12 @@ pub fn put(self: *SqliteCache, req: CachePutRequest, body: []const u8) !void {
     try HeaderEncoder.all(&encoded.writer, req.headers);
     const vary_digest = varyDigest(req.headers, req.request_headers);
 
-    const conn = try self.pool.acquire();
+    var conn = try self.pool.acquire();
     defer self.pool.release(conn);
 
-    try conn.exec(
-        \\ insert or replace into cache
-        \\     (url, status, stored_at, age_at_store, max_age, must_revalidate,
-        \\     content_type, etag, last_modified, vary_headers, headers, body)
-        \\ values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-    , .{
+    try conn.exec(.insert, .{
         req.url,
+        req.private,
         @as(i64, @intCast(req.status)),
         req.stored_at,
         @as(i64, @intCast(req.age_at_store)),
@@ -326,56 +382,53 @@ pub fn put(self: *SqliteCache, req: CachePutRequest, body: []const u8) !void {
     log.debug(.cache, "put", .{ .url = req.url, .body_len = body.len });
 }
 
-pub fn putScriptCache(self: *SqliteCache, url: []const u8, body: []const u8, bytes: []const u8) !void {
-    const conn = try self.pool.acquire();
+pub fn putScriptCache(self: *SqliteCache, url: []const u8, body: []const u8, bytes: []const u8, muted: bool) !void {
+    var conn = try self.pool.acquire();
     defer self.pool.release(conn);
 
     // We match on the body to make sure we're setting the script_cache for
     // the right body. It is possible, though unlikely, that this row has been
     // updated since we read it with a new body. If so, our cached script would
     // no longer be valid.
-    try conn.exec(
-        "update cache set script_cache = $1 where url = $2 and body = $3",
-        .{ Blob{ .data = bytes }, url, Blob{ .data = body } },
-    );
+    try conn.exec(.put_script_cache, .{ Blob{ .data = bytes }, muted, url, Blob{ .data = body } });
 }
 
 pub fn clear(self: *SqliteCache) !void {
-    const conn = try self.pool.acquire();
+    var conn = try self.pool.acquire();
     defer self.pool.release(conn);
 
-    try conn.exec("delete from cache", .{});
+    try conn.raw().exec("delete from cache", .{});
     log.debug(.cache, "clear", .{});
 }
 
 pub fn evict(self: *SqliteCache, url: []const u8) void {
-    const conn = self.pool.acquire() catch |err| {
+    var conn = self.pool.acquire() catch |err| {
         log.err(.cache, "sqlite acquire", .{ .url = url, .err = err });
         return;
     };
     defer self.pool.release(conn);
 
-    deleteEntry(conn, url);
+    deleteEntry(&conn, url);
     log.debug(.cache, "evict", .{ .url = url });
 }
 
-fn deleteEntry(conn: Sqlite.Conn, url: []const u8) void {
-    conn.exec("delete from cache where url = $1", .{url}) catch |err| {
+fn deleteEntry(conn: *Pool.Conn, url: []const u8) void {
+    conn.exec(.delete, .{url}) catch |err| {
         log.err(.cache, "delete from cache", .{ .url = url, .err = err });
     };
 }
 
-fn discardCorrupt(conn: Sqlite.Conn, url: []const u8) void {
+fn discardCorrupt(conn: *Pool.Conn, url: []const u8) void {
     log.warn(.cache, "discarding corrupt entry", .{ .url = url });
     deleteEntry(conn, url);
 }
 
 pub fn renew(self: *SqliteCache, arena: std.mem.Allocator, req: RenewResponse) !void {
-    const conn = try self.pool.acquire();
+    var conn = try self.pool.acquire();
     defer self.pool.release(conn);
 
-    try conn.begin(.immediate);
-    defer conn.rollback() catch {};
+    try conn.raw().begin(.immediate);
+    defer conn.raw().rollback() catch {};
 
     assertLowercaseNames(req.headers);
 
@@ -383,10 +436,10 @@ pub fn renew(self: *SqliteCache, arena: std.mem.Allocator, req: RenewResponse) !
     // content-length, which describes the 304 itself.
     var encoded: std.Io.Writer.Allocating = .init(arena);
     var encoder: HeaderEncoder = .{ .writer = &encoded.writer };
-    keepStoredHeaders(conn, &encoder, req) catch |err| switch (err) {
+    keepStoredHeaders(&conn, &encoder, req, self.privatecache) catch |err| switch (err) {
         error.CorruptEntry => {
-            discardCorrupt(conn, req.url);
-            try conn.commit();
+            discardCorrupt(&conn, req.url);
+            try conn.raw().commit();
             return;
         },
         else => return err,
@@ -404,19 +457,7 @@ pub fn renew(self: *SqliteCache, arena: std.mem.Allocator, req: RenewResponse) !
 
     const directive = req.directive();
 
-    try conn.exec(
-        \\ update cache
-        \\ set stored_at = $1,
-        \\     age_at_store = $2,
-        \\     max_age = coalesce($3, max_age),
-        \\     must_revalidate = coalesce($4, must_revalidate),
-        \\     content_type = coalesce($5, content_type),
-        \\     etag = coalesce($6, etag),
-        \\     last_modified = coalesce($7, last_modified),
-        \\     vary_headers = $8,
-        \\     headers = $9
-        \\ where url = $10
-    , .{
+    try conn.exec(.renew_update, .{
         directive.timestamp,
         directive.age_at_store,
         directive.max_age,
@@ -429,7 +470,7 @@ pub fn renew(self: *SqliteCache, arena: std.mem.Allocator, req: RenewResponse) !
         req.url,
     });
 
-    try conn.commit();
+    try conn.raw().commit();
 
     log.debug(.cache, "renewed", .{
         .url = req.url,
@@ -438,8 +479,8 @@ pub fn renew(self: *SqliteCache, arena: std.mem.Allocator, req: RenewResponse) !
 }
 
 // Encodes the stored headers the 304 doesn't replace.
-fn keepStoredHeaders(conn: Sqlite.Conn, encoder: *HeaderEncoder, req: RenewResponse) !void {
-    var current = try conn.row("select headers from cache where url = $1", .{req.url}) orelse {
+fn keepStoredHeaders(conn: *Pool.Conn, encoder: *HeaderEncoder, req: RenewResponse, privatecache: bool) !void {
+    const current = try conn.row(.keep_stored_headers, .{ req.url, privatecache }) orelse {
         log.debug(.cache, "miss", .{ .url = req.url, .reason = "missing" });
         return error.CacheEntryNotFound;
     };
@@ -609,7 +650,7 @@ const HeaderIterator = struct {
 const testing = @import("../../testing.zig");
 
 fn setupCache(allocator: std.mem.Allocator) !SqliteCache {
-    return .init(allocator, .memory, 0);
+    return .init(allocator, .memory, 0, false);
 }
 
 test "SqliteCache: basic put and get" {
@@ -620,6 +661,7 @@ test "SqliteCache: basic put and get" {
     const req = CachePutRequest{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -652,6 +694,7 @@ test "SqliteCache: get expiration" {
     const req = CachePutRequest{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 900,
@@ -690,6 +733,7 @@ test "SqliteCache: get expiration (without validators)" {
     const req = CachePutRequest{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 900,
@@ -724,6 +768,7 @@ test "SqliteCache: put override" {
         const req = CachePutRequest{
             .url = "https://example.com",
             .content_type = "text/html",
+            .private = false,
             .status = 200,
             .stored_at = 5000,
             .age_at_store = 0,
@@ -746,6 +791,7 @@ test "SqliteCache: put override" {
         const req = CachePutRequest{
             .url = "https://example.com",
             .content_type = "text/html",
+            .private = false,
             .status = 200,
             .stored_at = 10000,
             .age_at_store = 0,
@@ -770,6 +816,7 @@ fn putVary(cache: *SqliteCache, now: u64, vary: []const u8, request_headers: []c
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -860,7 +907,7 @@ test "SqliteCache: vary stores one digest of the request's values" {
 
     const conn = try cache.pool.acquire();
     defer cache.pool.release(conn);
-    var row = (try conn.row("select vary_headers from cache", .{})).?;
+    var row = (try conn.raw().row("select vary_headers from cache", .{})).?;
     defer row.deinit();
 
     var expected: [Sha256.digest_length]u8 = undefined;
@@ -876,6 +923,7 @@ test "SqliteCache: clear removes all entries" {
     try cache.put(.{
         .url = "https://example.com/a",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -887,6 +935,7 @@ test "SqliteCache: clear removes all entries" {
     try cache.put(.{
         .url = "https://example.com/b",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -944,6 +993,7 @@ test "SqliteCache: put after clear works" {
     const req = CachePutRequest{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -979,6 +1029,7 @@ test "SqliteCache: evict removes entry" {
     const req = CachePutRequest{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1013,6 +1064,7 @@ test "SqliteCache: renew refreshes expiry" {
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1053,6 +1105,7 @@ test "SqliteCache: renew preserves body" {
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1089,6 +1142,7 @@ test "SqliteCache: script cache is kept by renew and cleared by put" {
     const req: CachePutRequest = .{
         .url = "https://example.com/a.js",
         .content_type = "text/javascript",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1100,26 +1154,42 @@ test "SqliteCache: script cache is kept by renew and cleared by put" {
     try testing.expectEqual(null, try getScriptCache(&cache, now));
 
     // Not written when the stored body isn't the one the bytes came from.
-    try cache.putScriptCache(req.url, "var a = 2;", "stale");
+    try cache.putScriptCache(req.url, "var a = 2;", "stale", false);
     try testing.expectEqual(null, try getScriptCache(&cache, now));
 
-    try cache.putScriptCache(req.url, "var a = 1;", "compiled");
+    try cache.putScriptCache(req.url, "var a = 1;", "compiled", true);
     try testing.expectEqual("compiled", (try getScriptCache(&cache, now)).?);
+    try testing.expectEqual(true, try getScriptCacheMuted(&cache, now));
 
     try cache.renew(testing.arena_allocator, .{ .url = req.url, .timestamp = now + 100, .headers = &.{}, .request_headers = &.{} });
     try testing.expectEqual("compiled", (try getScriptCache(&cache, now + 100)).?);
+    try testing.expectEqual(true, try getScriptCacheMuted(&cache, now + 100));
 
+    try cache.putScriptCache(req.url, "var a = 1;", "unmuted", false);
+    try testing.expectEqual("unmuted", (try getScriptCache(&cache, now)).?);
+    try testing.expectEqual(false, try getScriptCacheMuted(&cache, now));
+
+    try cache.putScriptCache(req.url, "var a = 1;", "compiled", true);
     try cache.put(req, "var a = 1;");
     try testing.expectEqual(null, try getScriptCache(&cache, now));
+    try testing.expectEqual(false, try getScriptCacheMuted(&cache, now));
 }
 
-fn getScriptCache(cache: *SqliteCache, now: u64) !?[]const u8 {
+fn getScriptCacheHit(cache: *SqliteCache, now: u64) !CachedResponse {
     const result = try cache.get(testing.arena_allocator, testing.arena_allocator, .{
         .url = "https://example.com/a.js",
         .timestamp = now,
         .request_headers = &.{},
     });
-    return result.hit.script_cache;
+    return result.hit;
+}
+
+fn getScriptCache(cache: *SqliteCache, now: u64) !?[]const u8 {
+    return (try getScriptCacheHit(cache, now)).script_cache;
+}
+
+fn getScriptCacheMuted(cache: *SqliteCache, now: u64) !bool {
+    return (try getScriptCacheHit(cache, now)).script_cache_muted;
 }
 
 test "SqliteCache: renew merges the 304's headers into the stored ones" {
@@ -1130,6 +1200,7 @@ test "SqliteCache: renew merges the 304's headers into the stored ones" {
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "application/json",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1188,6 +1259,7 @@ test "SqliteCache: renew recomputes the vary digest" {
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1238,6 +1310,7 @@ test "SqliteCache: maintenance purges expired entries without validators" {
     try cache.put(.{
         .url = "https://example.com/expired",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = 5000,
         .age_at_store = 0,
@@ -1250,6 +1323,7 @@ test "SqliteCache: maintenance purges expired entries without validators" {
     try cache.put(.{
         .url = "https://example.com/revalidate",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = 5000,
         .age_at_store = 0,
@@ -1263,6 +1337,7 @@ test "SqliteCache: maintenance purges expired entries without validators" {
     try cache.put(.{
         .url = "https://example.com/fresh",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = 6900,
         .age_at_store = 0,
@@ -1291,13 +1366,13 @@ test "SqliteCache: maintenance purges expired entries without validators" {
 }
 
 test "SqliteCache: expired purge uses the cache_expiry index" {
-    var cache = try SqliteCache.init(testing.allocator, .memory, 0);
+    var cache = try setupCache(testing.allocator);
     defer cache.deinit();
 
     const conn = try cache.pool.acquire();
     defer cache.pool.release(conn);
 
-    var plan = (try conn.row(
+    var plan = (try conn.raw().row(
         "explain query plan " ++ purge_expired_sql,
         .{@as(i64, 0)},
     )) orelse return error.NoQueryPlan;
@@ -1311,7 +1386,7 @@ test "SqliteCache: expired purge uses the cache_expiry index" {
 }
 
 test "SqliteCache: evicts oldest entries over the limit" {
-    var cache = try SqliteCache.init(testing.allocator, .memory, 3);
+    var cache = try SqliteCache.init(testing.allocator, .memory, 3, false);
     defer cache.deinit();
 
     const now: u64 = @intCast(std.Io.Timestamp.now(testing.io, .boot).toSeconds());
@@ -1327,6 +1402,7 @@ test "SqliteCache: evicts oldest entries over the limit" {
         try cache.put(.{
             .url = url,
             .content_type = "text/html",
+            .private = false,
             .status = 200,
             .stored_at = now + i,
             .age_at_store = 0,
@@ -1366,13 +1442,14 @@ test "SqliteCache: starts over from an unreadable database" {
     const cache_dir = try std.Io.Dir.path.join(testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     defer testing.allocator.free(cache_dir);
 
-    var cache = try SqliteCache.init(testing.allocator, .{ .path = cache_dir }, 0);
+    var cache = try SqliteCache.init(testing.allocator, .{ .path = cache_dir }, 0, false);
     defer cache.deinit();
 
     const now: u64 = @intCast(std.Io.Timestamp.now(testing.io, .boot).toSeconds());
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1408,20 +1485,21 @@ test "SqliteCache: starts over from another schema version" {
         try conn.exec("create table cache (url text not null primary key, body blob not null) strict", .{});
     }
 
-    var cache = try SqliteCache.init(testing.allocator, .{ .path = cache_dir }, 0);
+    var cache = try SqliteCache.init(testing.allocator, .{ .path = cache_dir }, 0, false);
     defer cache.deinit();
 
     {
         const conn = try cache.pool.acquire();
         defer cache.pool.release(conn);
-        try testing.expectEqual(schema_version, (try conn.scalar(i64, "pragma user_version", .{})).?);
-        try testing.expectEqual(0, (try conn.scalar(i64, "select count(*) from sqlite_schema where name = 'migrations'", .{})).?);
+        try testing.expectEqual(schema_version, (try conn.raw().scalar(i64, "pragma user_version", .{})).?);
+        try testing.expectEqual(0, (try conn.raw().scalar(i64, "select count(*) from sqlite_schema where name = 'migrations'", .{})).?);
     }
 
     const now: u64 = @intCast(std.Io.Timestamp.now(testing.io, .boot).toSeconds());
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1445,6 +1523,7 @@ fn putCorruptible(cache: *SqliteCache, now: u64) !void {
     try cache.put(.{
         .url = "https://example.com",
         .content_type = "text/html",
+        .private = false,
         .status = 200,
         .stored_at = now,
         .age_at_store = 0,
@@ -1458,13 +1537,13 @@ fn putCorruptible(cache: *SqliteCache, now: u64) !void {
 fn corrupt(cache: *SqliteCache, sql: [:0]const u8) !void {
     const conn = try cache.pool.acquire();
     defer cache.pool.release(conn);
-    try conn.exec(sql, .{});
+    try conn.raw().exec(sql, .{});
 }
 
 fn entryCount(cache: *SqliteCache) !i64 {
     const conn = try cache.pool.acquire();
     defer cache.pool.release(conn);
-    return (try conn.scalar(i64, "select count(*) from cache", .{})).?;
+    return (try conn.raw().scalar(i64, "select count(*) from cache", .{})).?;
 }
 
 test "SqliteCache: get discards a corrupt entry" {

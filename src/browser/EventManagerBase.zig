@@ -354,7 +354,7 @@ pub fn dispatchDirect(
     }
 
     event.acquireRef();
-    defer _ = event.releaseRef(page);
+    defer _ = event.releaseRef(page.group);
 
     const task_scope = ctx.attribution.enterIfUntagged(.event, event._type_string.str());
     defer if (task_scope) |ts| ts.exit();
@@ -362,7 +362,7 @@ pub fn dispatchDirect(
     if (comptime opts.inject_target) {
         event._target = target;
         event._dispatch_target = target;
-        event.holdTarget(target, page);
+        event.holdTarget(target, page.group);
     }
 
     var ls: js.Local.Scope = undefined;
@@ -746,8 +746,10 @@ pub const Listener = struct {
     // Reports a listener exception to the relevant global (firing
     // window.onerror / an "error" event) without stopping the dispatch.
     fn reportException(try_catch: *js.TryCatch, local: *const js.Local) void {
-        const exc = try_catch.exceptionValue() orelse return;
-        reportExceptionValue(local, exc);
+        const thrown = try_catch.thrown() orelse return;
+        local.ctx.global.reportException(thrown) catch |err| {
+            log.debug(.event, "listener report error", .{ .err = err });
+        };
     }
 
     fn reportExceptionValue(local: *const js.Local, exc: js.Value) void {

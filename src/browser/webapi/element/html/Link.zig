@@ -16,14 +16,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-const lp = @import("lightpanda");
 const std = @import("std");
+const lp = @import("lightpanda");
+
 const js = @import("../../../js/js.zig");
-const Factory = @import("../../../Factory.zig");
 const Frame = @import("../../../Frame.zig");
+const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const StyleSheetList = @import("../../css/StyleSheetList.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
 
 const HtmlElement = @import("../Html.zig");
@@ -60,9 +62,6 @@ pub fn asNode(self: *Link) *Node {
 pub fn getHref(self: *Link, frame: *Frame) ![]const u8 {
     const element = self.asElement();
     const href = element.getAttributeInterned("href") orelse return "";
-    if (href.len == 0) {
-        return "";
-    }
     return element.asNode().resolveURLReflect(href, frame, .{});
 }
 
@@ -240,6 +239,14 @@ pub const Build = struct {
 
     pub fn disconnected(element: *Element, _: *Frame) !void {
         element.as(Link)._generation +%= 1;
+    }
+
+    // A moved link keeps its sheet. That sheet takes the link's new position.
+    pub fn connected(element: *Element, frame: *Frame) !void {
+        const sheet = element.as(Link)._sheet orelse return;
+        const sheets = try StyleSheetList.forNode(element.asNode(), frame) orelse return;
+        try sheets.reposition(sheet, frame);
+        sheet.rulesModified(frame);
     }
 
     pub fn created(node: *Node, frame: *Frame) !void {

@@ -50,6 +50,8 @@ pub const SPAN_MONO: u32 = 1 << 3;
 pub const SPAN_STRIKE: u32 = 1 << 4;
 /// `color` holds 0xRRGGBB when set.
 pub const SPAN_HAS_COLOR: u32 = 1 << 5;
+/// visibility:hidden: laid out, taking its room on the line, but not drawn.
+pub const SPAN_HIDDEN: u32 = 1 << 6;
 
 /// Block kinds; 0 is a paragraph. `level` is 1..=6 for headings.
 pub const BLOCK_HEADING: u8 = 1;
@@ -102,10 +104,16 @@ pub const BOX_CLIP: u32 = 1 << 1;
 /// (white-space: pre or nowrap).
 pub const BOX_NOWRAP: u32 = 1 << 2;
 
+/// The box's text is drawn only in the lines that fit inside the box's
+/// height; a line that does is drawn whole, even past the box's right edge
+/// (overflow: hidden, where a glyph wider than the layout measured it
+/// shouldn't be lost).
+pub const BOX_CLIP_LINES: u32 = 1 << 3;
+
 /// A box placed by the page's own layout (`lp_render_boxes_png`), in CSS px
 /// from the top-left of the output. Its text starts at the box's top-left
 /// corner and wraps at its width (unless BOX_NOWRAP), but isn't clipped to
-/// it unless BOX_CLIP.
+/// it unless BOX_CLIP or BOX_CLIP_LINES.
 #[repr(C)]
 pub struct LpBox {
     pub x: f32,
@@ -332,6 +340,7 @@ pub struct LpAbi {
     pub box_outline: u32,
     pub box_clip: u32,
     pub box_nowrap: u32,
+    pub box_clip_lines: u32,
 
     pub opts_size: u32,
     pub opts_align: u32,
@@ -433,6 +442,7 @@ pub struct LpAbi {
     pub span_mono: u32,
     pub span_strike: u32,
     pub span_has_color: u32,
+    pub span_hidden: u32,
 
     pub block_heading: u32,
     pub block_pre: u32,
@@ -489,6 +499,7 @@ pub unsafe extern "C" fn lp_render_abi(out: *mut LpAbi) {
         box_outline: BOX_OUTLINE,
         box_clip: BOX_CLIP,
         box_nowrap: BOX_NOWRAP,
+        box_clip_lines: BOX_CLIP_LINES,
 
         opts_size: size_of::<LpRenderOpts>() as u32,
         opts_align: align_of::<LpRenderOpts>() as u32,
@@ -590,6 +601,7 @@ pub unsafe extern "C" fn lp_render_abi(out: *mut LpAbi) {
         span_mono: SPAN_MONO,
         span_strike: SPAN_STRIKE,
         span_has_color: SPAN_HAS_COLOR,
+        span_hidden: SPAN_HIDDEN,
 
         block_heading: BLOCK_HEADING as u32,
         block_pre: BLOCK_PRE as u32,
@@ -861,7 +873,7 @@ impl LayoutHandle {
         h
     }
 
-    fn export_layout(&mut self, layout: &Layout<Rgb>, ox: f32, oy: f32) {
+    fn export_layout(&mut self, layout: &Layout<Rgba>, ox: f32, oy: f32) {
         for line in layout.lines() {
             let m = line.metrics();
             let runs = self.runs.len() as u32;
@@ -913,7 +925,7 @@ impl LayoutHandle {
         }
     }
 
-    fn export_run(&mut self, gr: &GlyphRun<Rgb>, oy: f32) {
+    fn export_run(&mut self, gr: &GlyphRun<Rgba>, oy: f32) {
         let run = gr.run();
         let style = gr.style();
         let m = run.metrics();
@@ -926,7 +938,7 @@ impl LayoutHandle {
                 advance: g.advance,
             });
         }
-        let deco = |d: &Option<parley::layout::Decoration<Rgb>>, off: f32, size: f32| match d {
+        let deco = |d: &Option<parley::layout::Decoration<Rgba>>, off: f32, size: f32| match d {
             Some(d) => LpDecoration {
                 enabled: 1,
                 offset: d.offset.unwrap_or(off),
@@ -1088,8 +1100,8 @@ struct BoxItem {
     /// How far a glyph can reach past its line box
     slop: f32,
     outline: bool,
-    clip: bool,
-    text: Option<Layout<Rgb>>,
+    fit: Option<Fit>,
+    text: Option<Layout<Rgba>>,
 }
 
 struct Block<'a> {
@@ -1102,10 +1114,11 @@ struct Block<'a> {
     spans: Vec<Span<'a>>,
 }
 
+/// Alpha 0 is text that's laid out but not drawn (SPAN_HIDDEN).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Rgb(u8, u8, u8);
+struct Rgba(u8, u8, u8, u8);
 
-impl Rgb {
+impl Rgba {
     fn packed(self) -> u32 {
         (self.0 as u32) << 16 | (self.1 as u32) << 8 | self.2 as u32
     }
@@ -1116,11 +1129,11 @@ const PAGE_MARGIN: f32 = 16.0;
 const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 20.0;
 const PRE_PAD: f32 = 8.0;
-const TEXT_COLOR: Rgb = Rgb(0x1f, 0x1f, 0x1f);
-const RULE_COLOR: Rgb = Rgb(0xcc, 0xcc, 0xcc);
-const PRE_BG: Rgb = Rgb(0xf4, 0xf4, 0xf4);
+const TEXT_COLOR: Rgba = Rgba(0x1f, 0x1f, 0x1f, 0xff);
+const RULE_COLOR: Rgba = Rgba(0xcc, 0xcc, 0xcc, 0xff);
+const PRE_BG: Rgba = Rgba(0xf4, 0xf4, 0xf4, 0xff);
 /// Box outlines in the layout render
-const BOX_COLOR: Rgb = Rgb(0xd8, 0xd8, 0xd8);
+const BOX_COLOR: Rgba = Rgba(0xd8, 0xd8, 0xd8, 0xff);
 /// text_measure.LINE_HEIGHT, which the layout sizes boxes with
 const BOX_LINE_HEIGHT: f32 = 1.2;
 /// Device pixels per side. Chrome's own full-page captures top out around here.
@@ -1141,7 +1154,7 @@ type GlyphKey = (usize, u32);
 pub struct Renderer {
     fcx: FontContext,
     fallbacks: Vec<FallbackFace>,
-    lcx: LayoutContext<Rgb>,
+    lcx: LayoutContext<Rgba>,
     glyph_cache: HashMap<GlyphKey, Option<tiny_skia::Path>>,
 }
 
@@ -1189,7 +1202,7 @@ impl FallbackFace {
 /// column; `layout` itself is in device px (layout px times the scale it
 /// was built with).
 pub(crate) struct Placed {
-    layout: Layout<Rgb>,
+    layout: Layout<Rgba>,
     x: f32,
     y: f32,
     kind: u8,
@@ -1199,7 +1212,7 @@ pub(crate) struct Placed {
 }
 
 pub(crate) struct Marker {
-    layout: Layout<Rgb>,
+    layout: Layout<Rgba>,
     /// Device px; already right-aligned into the gutter.
     x: f32,
 }
@@ -1317,7 +1330,7 @@ impl Renderer {
     /// text in the monospace face.
     fn text_layout(
         &mut self,
-        layout: &mut Layout<Rgb>,
+        layout: &mut Layout<Rgba>,
         spans: &[Span],
         mono: bool,
         size: f32,
@@ -1342,7 +1355,7 @@ impl Renderer {
         // The Zig walker already collapsed whitespace; preserving lets
         // "\n" (from <br> and <pre>) act as a hard break.
         builder.set_white_space_mode(WhiteSpaceCollapse::Preserve);
-        let mut props: Vec<StyleProperty<Rgb>> = Vec::with_capacity(6);
+        let mut props: Vec<StyleProperty<Rgba>> = Vec::with_capacity(6);
         for span in spans {
             props.clear();
             if span.flags & SPAN_BOLD != 0 {
@@ -1364,14 +1377,20 @@ impl Renderer {
                 props.push(StyleProperty::FontSize(size * 0.9));
             }
             if span.flags & SPAN_HAS_COLOR != 0 {
-                let c = Rgb(
+                let c = Rgba(
                     (span.color >> 16) as u8,
                     (span.color >> 8) as u8,
                     span.color as u8,
+                    0xff,
                 );
                 props.push(StyleProperty::Brush(c));
                 props.push(StyleProperty::UnderlineBrush(Some(c)));
                 props.push(StyleProperty::StrikethroughBrush(Some(c)));
+            }
+            if span.flags & SPAN_HIDDEN != 0 {
+                // After the color, so hidden wins; draw_glyph_run skips the
+                // run, its underline too
+                props.push(StyleProperty::Brush(Rgba::default()));
             }
             builder.push_style_modification_span(&props);
             builder.push_text(span.text);
@@ -1590,7 +1609,16 @@ impl Renderer {
             if !spans_from_ffi(&mut spans, b.spans, b.spans_len) {
                 return (0, RC_INVALID);
             }
-            let clip = b.flags & BOX_CLIP != 0;
+            let fit = if b.flags & BOX_CLIP != 0 {
+                Some(Fit { width, height })
+            } else if b.flags & BOX_CLIP_LINES != 0 {
+                Some(Fit {
+                    width: f32::INFINITY,
+                    height,
+                })
+            } else {
+                None
+            };
             let mut text = None;
             let mut extent = height;
             if !spans.is_empty() {
@@ -1607,7 +1635,7 @@ impl Renderer {
                 let wrap = b.flags & BOX_NOWRAP == 0;
                 layout.break_all_lines(wrap.then_some(width.max(1.0)));
                 layout.align(Alignment::Start, AlignmentOptions::default());
-                if !clip {
+                if fit.is_none() {
                     extent = extent.max(layout.height());
                 }
                 text = Some(layout);
@@ -1621,7 +1649,7 @@ impl Renderer {
                     extent,
                     slop: font_size * BOX_LINE_HEIGHT * scale,
                     outline: b.flags & BOX_OUTLINE != 0,
-                    clip,
+                    fit,
                     text,
                 });
             }
@@ -1659,11 +1687,7 @@ impl Renderer {
                     }
                 }
                 if let Some(layout) = &item.text {
-                    let fit = item.clip.then_some(Fit {
-                        width: item.width,
-                        height: item.height,
-                    });
-                    self.draw_layout(band, layout, x, y, item.slop, fit);
+                    self.draw_layout(band, layout, x, y, item.slop, item.fit);
                 }
             }
         });
@@ -1676,7 +1700,7 @@ impl Renderer {
     fn draw_layout(
         &mut self,
         pixmap: &mut Pixmap,
-        layout: &Layout<Rgb>,
+        layout: &Layout<Rgba>,
         ox: f32,
         oy: f32,
         slop: f32,
@@ -1707,7 +1731,7 @@ impl Renderer {
     fn draw_glyph_run(
         &mut self,
         pixmap: &mut Pixmap,
-        gr: &GlyphRun<Rgb>,
+        gr: &GlyphRun<Rgba>,
         ox: f32,
         oy: f32,
         right: f32,
@@ -1736,6 +1760,9 @@ impl Renderer {
         let scale = font_size / upem;
 
         let style = gr.style();
+        if style.brush.3 == 0 {
+            return;
+        }
         let mut paint = Paint::default();
         paint.anti_alias = true;
         paint.set_color_rgba8(style.brush.0, style.brush.1, style.brush.2, 255);

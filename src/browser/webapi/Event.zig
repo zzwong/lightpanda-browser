@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 const EventManager = @import("../EventManager.zig");
 
 const Node = @import("Node.zig");
@@ -49,6 +50,9 @@ _dispatch_related_target: ?*EventTarget = null,
 // event keeps it alive, since `target` can be read after the target's own JS
 // wrapper is collected (e.g. an error event a promise was rejected with).
 _held_target: ?*EventTarget = null,
+/// Ditto for `MouseEvent` or `FocusEvent`; kept alive the same way. Apart from
+/// the subtype's own pointer, which dispatch retargets and can reset.
+_held_related_target: ?*EventTarget = null,
 _prevent_default: bool = false,
 _stop_propagation: bool = false,
 _stop_immediate_propagation: bool = false,
@@ -178,30 +182,41 @@ fn initEvent(
     self._prevent_default = false;
 }
 
-pub fn holdTarget(self: *Event, target: *EventTarget, page: *Page) void {
-    if (self._held_target == target) {
+pub fn holdTarget(self: *Event, target: *EventTarget, group: *PageGroup) void {
+    hold(&self._held_target, target, group);
+}
+
+pub fn holdRelatedTarget(self: *Event, related: ?*EventTarget, group: *PageGroup) void {
+    hold(&self._held_related_target, related, group);
+}
+
+fn hold(held: *?*EventTarget, target: ?*EventTarget, group: *PageGroup) void {
+    if (held.* == target) {
         return;
     }
-    const held = target.retain(page);
-    if (self._held_target) |previous| {
-        previous.releaseRetained(page);
+    const retained = if (target) |t| t.retain(group) else false;
+    if (held.*) |previous| {
+        previous.releaseRetained(group);
     }
-    self._held_target = if (held) target else null;
+    held.* = if (retained) target else null;
 }
 
 pub fn acquireRef(self: *Event) void {
     self._rc.acquire();
 }
 
-pub fn deinit(self: *Event, page: *Page) void {
+pub fn deinit(self: *Event, group: *PageGroup) void {
     if (self._held_target) |target| {
-        target.releaseRetained(page);
+        target.releaseRetained(group);
     }
-    deinitSubtypes(self, page);
+    if (self._held_related_target) |related| {
+        related.releaseRetained(group);
+    }
+    deinitSubtypes(self, group);
     self._arena.release();
 }
 
-fn deinitSubtypes(value: anytype, page: *Page) void {
+fn deinitSubtypes(value: anytype, group: *PageGroup) void {
     const T = @typeInfo(@TypeOf(value)).pointer.child;
     if (T != Event and (@hasDecl(T, "acquireRef") or @hasDecl(T, "releaseRef"))) {
         @compileError(@typeName(T) ++ " must not define acquireRef/releaseRef: the RC is Event's; put cleanup in deinit");
@@ -210,18 +225,18 @@ fn deinitSubtypes(value: anytype, page: *Page) void {
         switch (value._type) {
             inline else => |child| {
                 if (@typeInfo(@TypeOf(child)) == .pointer) {
-                    deinitSubtypes(child, page);
+                    deinitSubtypes(child, group);
                 }
             },
         }
     }
     if (T != Event and @hasDecl(T, "deinit")) {
-        value.deinit(page);
+        value.deinit(group);
     }
 }
 
-pub fn releaseRef(self: *Event, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Event, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn as(self: *Event, comptime T: type) *T {
@@ -559,7 +574,7 @@ test "WebApi: Event subtype cleanup runs when dispatch drops the last ref" {
     // onerror gets the ErrorEvent's fields, not the event, so no JS wrapper
     // ever holds the event: the Zig side drops the last reference.
     _ = try ls.local.exec("window.onerror = () => true;", null);
-    const before = frame.page.globals.list.items.len;
+    const before = frame.page_group.globals.list.items.len;
     _ = try ls.local.exec("for (let i = 0; i < 10; i++) reportError(new Error('x'));", null);
-    try testing.expectEqual(before, frame.page.globals.list.items.len);
+    try testing.expectEqual(before, frame.page_group.globals.list.items.len);
 }

@@ -697,7 +697,7 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                         Element.Html.Script,
                         namespace,
                         attribute_iterator,
-                        .{},
+                        .{ ._parser_inserted = from_parser, ._force_async = !from_parser },
                     ),
                     asUint("button") => return createHtmlElementT(
                         document,
@@ -1203,9 +1203,9 @@ fn constructForToken(frame: *Frame, definition: *CustomElementDefinition, tag_na
     const object = ls.toLocal(definition.constructor).newInstanceThrow() catch |err| {
         if (err != error.ExecutionTerminated) {
             log.debug(.js, "custom element constructor", .{ .name = name, .err = err, .type = frame._type, .url = frame.url });
-            if (try_catch.exceptionValue()) |exc| {
+            if (try_catch.thrown()) |thrown| {
                 // Spec: report the exception
-                frame.window.reportError(exc, frame) catch {};
+                frame.window.reportException(thrown, frame) catch {};
             }
         }
         return err;
@@ -1307,12 +1307,12 @@ fn initSvgElement(frame: *Frame, element: *Element, attribute_iterator: anytype)
     return element.asNode();
 }
 
-// Allocation and scratch for nodes of `document`: its frame's, or the page's
-// root frame's for a document without a browsing context. Anything that
-// depends on the browsing context itself goes through `document._frame` and is
-// skipped when that is null.
+// Allocation and scratch for nodes of `document`: its frame's, or the root
+// frame of a Page of its group for a document without a browsing context.
+// Anything that depends on the browsing context itself goes through
+// `document._frame` and is skipped when that is null.
 fn frameOf(document: *const Node.Document) *Frame {
-    return document._frame orelse &document._page.frame;
+    return document._frame orelse &document._page_group.firstPage().frame;
 }
 
 fn populateElementAttributes(frame: *Frame, element: *Element, list: anytype) !void {

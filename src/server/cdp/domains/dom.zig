@@ -25,11 +25,8 @@ const NodeRegistry = @import("../../../NodeRegistry.zig");
 
 const dump = @import("../../../browser/dump.zig");
 const js = @import("../../../browser/js/js.zig");
-const Page = @import("../../../browser/Page.zig");
 const Frame = @import("../../../browser/Frame.zig");
-const File = @import("../../../browser/webapi/File.zig");
-const Blob = @import("../../../browser/webapi/Blob.zig");
-const Factory = @import("../../../browser/Factory.zig");
+const file_input = @import("../../file_input.zig");
 const xpath = @import("../../../browser/xpath/Evaluator.zig");
 const DOMNode = @import("../../../browser/webapi/Node.zig");
 const Range = @import("../../../browser/webapi/Range.zig");
@@ -59,6 +56,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         requestNode,
         setFileInputFiles,
         focus,
+        getNodeForLocation,
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
@@ -80,6 +78,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         .requestNode => return requestNode(cmd),
         .setFileInputFiles => return setFileInputFiles(cmd),
         .focus => return focus(cmd),
+        .getNodeForLocation => return getNodeForLocation(cmd),
     }
 }
 
@@ -168,7 +167,7 @@ fn performSearch(cmd: *CDP.Command) !void {
     }
 
     const list = try Selector.querySelectorAll(root, params.query, frame);
-    defer list.deinit(frame.page);
+    defer list.deinit(frame.page_group);
     return finishSearch(cmd, target, list._nodes);
 }
 
@@ -321,7 +320,7 @@ fn querySelectorAll(cmd: *CDP.Command) !void {
     };
 
     const selected_nodes = try Selector.querySelectorAll(node.dom, params.selector, frame);
-    defer selected_nodes.deinit(frame.page);
+    defer selected_nodes.deinit(frame.page_group);
 
     const nodes = selected_nodes._nodes;
 
@@ -693,10 +692,6 @@ fn requestNode(cmd: *CDP.Command) !void {
     return cmd.sendResult(.{ .nodeId = node.id }, .{});
 }
 
-// Cap matches Chrome's effective per-file limit; large enough for realistic
-// uploads, small enough to avoid runaway reads from a misbehaving driver.
-const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
-
 // https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-setFileInputFiles
 fn setFileInputFiles(cmd: *CDP.Command) !void {
     const params = (try cmd.params(struct {
@@ -716,17 +711,7 @@ fn setFileInputFiles(cmd: *CDP.Command) !void {
     // input/change fire through the owner frame's EventManager.
     const frame = element.ownerFrame(root) orelse return error.InvalidNodeId;
 
-    var files = try cmd.arena.alloc(*File, params.files.len);
-    {
-        // Files are created at refcount 0; selectFiles takes ownership. If a later
-        // path fails to load, release the arenas of the ones already created.
-        var created: usize = 0;
-        errdefer for (files[0..created]) |f| f._proto.deinit(frame.page);
-        for (params.files, 0..) |path, i| {
-            files[i] = try fileFromDiskPath(path, frame.page);
-            created = i + 1;
-        }
-    }
+    const files = try file_input.loadFromDisk(cmd.arena, frame.page, params.files);
     try input.selectFiles(files, frame);
 
     return cmd.sendResult(null, .{});
@@ -752,62 +737,44 @@ fn focus(cmd: *CDP.Command) !void {
     return cmd.sendResult(null, .{});
 }
 
-fn fileFromDiskPath(path: []const u8, page: *Page) !*File {
-    // Mirror File.init: a Blob and File sharing one reference-counted arena,
-    // but read the bytes straight off disk into it (single copy, no JS parts).
-    const arena = try page.getArena(.large, "File");
-    errdefer arena.release();
+// https://chromedevtools.github.io/devtools-protocol/tot/DOM/#method-getNodeForLocation
+fn getNodeForLocation(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        x: i32,
+        y: i32,
+        // Lightpanda has no user agent shadow roots: nothing to retarget.
+        includeUserAgentShadowDOM: bool = false,
+        ignorePointerEventsNone: bool = false,
+    })) orelse return error.InvalidParams;
 
-    const data = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, arena.allocator(), .limited(MAX_FILE_BYTES));
-    const stat = try std.Io.Dir.cwd().statFile(lp.io, path, .{});
-    const basename = std.fs.path.basename(path);
+    if (params.ignorePointerEventsNone) {
+        log.debug(.not_implemented, "DOM.getNodeForLocation", .{ .param = "ignorePointerEventsNone" });
+    }
 
-    const file = try Factory.chainedWithAllocator(arena.allocator(), .{
-        Blob{
-            ._rc = .{},
-            ._arena = arena,
-            ._type = undefined,
-            ._slice = data,
-            ._mime = mimeFromExtension(basename),
-        },
-        File{
-            ._proto = undefined,
-            ._name = try arena.dupe(u8, basename),
-            ._last_modified = stat.mtime.toMilliseconds(),
-        },
-    });
-    file._proto._type = .{ .file = file };
-    return file;
-}
+    const target = try cmd.target();
+    const frame = target.mainFrame() orelse return error.FrameNotLoaded;
 
-fn mimeFromExtension(name: []const u8) []const u8 {
-    const dot = std.mem.findScalarLast(u8, name, '.') orelse return "application/octet-stream";
-    if (dot + 1 >= name.len) return "application/octet-stream";
-    var buf: [16]u8 = undefined;
-    const ext_raw = name[dot + 1 ..];
-    if (ext_raw.len > buf.len) return "application/octet-stream";
-    const ext = std.ascii.lowerString(buf[0..ext_raw.len], ext_raw);
+    // As in Chrome, x and y are in the main frame's document: take its scroll
+    // off to get a viewport point. Like a mouse event, the hit goes into
+    // iframes and shadow trees.
+    const x = @as(f64, @floatFromInt(params.x)) - @as(f64, @floatFromInt(frame.window.getScrollX()));
+    const y = @as(f64, @floatFromInt(params.y)) - @as(f64, @floatFromInt(frame.window.getScrollY()));
+    const hit = try Frame.user_input.mouseHitTest(frame, x, y);
+    const element = hit.target orelse {
+        return cmd.sendError(-32000, "No node found at given location", .{});
+    };
 
-    const Map = std.StaticStringMap([]const u8);
-    const map = Map.initComptime(.{
-        .{ "txt", "text/plain" },
-        .{ "html", "text/html" },
-        .{ "htm", "text/html" },
-        .{ "css", "text/css" },
-        .{ "js", "text/javascript" },
-        .{ "json", "application/json" },
-        .{ "xml", "application/xml" },
-        .{ "pdf", "application/pdf" },
-        .{ "png", "image/png" },
-        .{ "jpg", "image/jpeg" },
-        .{ "jpeg", "image/jpeg" },
-        .{ "gif", "image/gif" },
-        .{ "webp", "image/webp" },
-        .{ "svg", "image/svg+xml" },
-        .{ "csv", "text/csv" },
-        .{ "zip", "application/zip" },
-    });
-    return map.get(ext) orelse "application/octet-stream";
+    const dom_node = element.asNode();
+    const node = try target.node_registry.register(dom_node);
+    // Send the path to the node so the client can use its nodeId.
+    var array = [1]*DOMNode{dom_node};
+    try dispatchSetChildNodes(cmd, array[0..]);
+
+    return cmd.sendResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(hit.frame._frame_id),
+        .nodeId = node.id,
+    }, .{});
 }
 
 const testing = @import("../testing.zig");
@@ -1531,7 +1498,7 @@ test "cdp.dom: remote object ids belong to the session that minted them" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-RO", .url = "cdp/dom1.html", .target_id = "FID-000000000R".*, .session_id = "SID-PRIMARY" });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
     const root = target.mainFrame() orelse unreachable;
     const html = root.document.getDocumentElement() orelse unreachable;
@@ -1830,4 +1797,99 @@ test "cdp.dom: getBoxModel of a text node" {
     const comment = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("c").?.asNode().firstChild().?);
     try ctx.processMessage(.{ .id = 3, .method = "DOM.getBoxModel", .params = .{ .nodeId = comment.id } });
     try ctx.expectSentError(-32000, "Could not compute box model.", .{ .id = 3 });
+}
+
+// The center of `element` in the main frame's document coordinates, as
+// DOM.getNodeForLocation takes them.
+fn locationOf(element: *DOMNode.Element, frame: *Frame, main: *Frame) struct { x: i32, y: i32 } {
+    const rect = toTopViewport(element.boundingClientRectValues(frame), element.asNode(), main);
+    return .{
+        .x = @intFromFloat(rect.x + rect.width / 2 + @as(f64, @floatFromInt(main.window.getScrollX()))),
+        .y = @intFromFloat(rect.y + rect.height / 2 + @as(f64, @floatFromInt(main.window.getScrollY()))),
+    };
+}
+
+test "cdp.dom: getNodeForLocation" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const a = main.document.getElementById("a").?;
+    const node = try target.node_registry.register(a.asNode());
+
+    const point = locationOf(a, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(main._frame_id),
+        .nodeId = node.id,
+    }, .{ .id = 1 });
+
+    // The nodeId is usable right away.
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.describeNode", .params = .{ .nodeId = node.id } });
+    try ctx.expectSentResult(.{ .node = .{ .nodeId = node.id, .localName = "div" } }, .{ .id = 2 });
+
+    // Outside the document, nothing is hit.
+    try ctx.processMessage(.{ .id = 3, .method = "DOM.getNodeForLocation", .params = .{ .x = -10, .y = -10 } });
+    try ctx.expectSentError(-32000, "No node found at given location", .{ .id = 3 });
+}
+
+test "cdp.dom: getNodeForLocation takes document coordinates" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        main.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("window.scrollTo(0, document.getElementById('b').offsetTop - 50)", null);
+    }
+    try testing.expect(main.window.getScrollY() > 0);
+
+    const b = main.document.getElementById("b").?;
+    const node = try target.node_registry.register(b.asNode());
+    const point = locationOf(b, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id, .nodeId = node.id }, .{ .id = 1 });
+}
+
+test "cdp.dom: getNodeForLocation goes into nested iframes" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_frames.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const nested = main.child_frames.items[0].child_frames.items[0];
+    const inner = nested.document.getElementById("inner").?;
+    const node = try target.node_registry.register(inner.asNode());
+
+    const point = locationOf(inner, nested, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{
+        .backendNodeId = node.id,
+        .frameId = &id.toFrameId(nested._frame_id),
+        .nodeId = node.id,
+    }, .{ .id = 1 });
+}
+
+test "cdp.dom: getNodeForLocation goes into shadow trees" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_shadow.html" });
+    const target = try testing.firstTarget(bc);
+    const main = target.mainFrame().?;
+    const host = main.document.getElementById("host").?;
+    const inner = host.getShadowRoot(main).?.getElementById("inner").?;
+    const node = try target.node_registry.register(inner.asNode());
+
+    const point = locationOf(inner, main, main);
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getNodeForLocation", .params = .{ .x = point.x, .y = point.y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id, .nodeId = node.id }, .{ .id = 1 });
 }

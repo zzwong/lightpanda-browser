@@ -50,6 +50,15 @@ pub fn tmpPath(tmp: *const std.testing.TmpDir, name: []const u8) ![:0]const u8 {
     return std.Io.Dir.path.joinZ(arena_allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, name });
 }
 
+/// Writes `data` to `name` inside a std.testing.tmpDir and returns its path
+/// (see tmpPath).
+pub fn writeTmpFile(tmp: *const std.testing.TmpDir, name: []const u8, data: []const u8) ![:0]const u8 {
+    const f = try tmp.dir.createFile(lp.io, name, .{ .truncate = true });
+    defer f.close(lp.io);
+    try f.writeStreamingAll(lp.io, data);
+    return tmpPath(tmp, name);
+}
+
 const App = @import("App.zig");
 const js = @import("browser/js/js.zig");
 const Config = @import("Config.zig");
@@ -667,6 +676,7 @@ test "tests:beforeAll" {
             .insecure_disable_tls_host_verification = true,
             .user_agent_suffix = "internal-tester",
             .ws_max_concurrent = 50,
+            .http_max_host_open = 16,
             .load_resources = .{ .worker = true, .iframe = true },
             .watchdog_ms = 0,
         },

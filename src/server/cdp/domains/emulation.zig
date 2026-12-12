@@ -158,7 +158,7 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
     };
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const http_client = cmd.httpClient();
+    const http_client = bc.session.http_client;
 
     // Applied even when the user agent is refused below: Playwright always
     // sends a Mozilla user agent alongside the locale it was asked for.
@@ -169,6 +169,13 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
         try http_client.setAcceptLanguageOverride(accept_language);
     }
 
+    // An empty user agent means "keep the browser's own", as in Chrome:
+    // Playwright sends one whenever a context has a locale and no user agent.
+    if (ua.len == 0) {
+        http_client.clearUserAgentOverride();
+        return cmd.sendResult(null, .{});
+    }
+
     if (reserved) {
         log.warn(.cdp, "Emulation.setUserAgentOverride", .{ .param = "userAgent", .value = ua, .info = "User agent must not contain Mozilla. The `userAgent` parameter was ignored." });
         try log_domain.sendWarning(cmd, "User agent override ignored: it must not contain Mozilla.");
@@ -176,7 +183,6 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
     }
 
     try http_client.setUserAgentOverride(ua);
-    bc.user_agent_changed = true;
 
     return cmd.sendResult(null, .{});
 }
@@ -246,7 +252,7 @@ fn setTimezoneOverride(cmd: *CDP.Command) !void {
         }
         return cmd.sendResult(null, .{});
     }
-    const owner = cmd.cdp.timezone_override_context orelse cmd.cdp.browser_context;
+    const owner = cmd.cdp.timezone_override_context orelse cmd.cdp.defaultContext();
     const peer_owns_override = browser.timezone_overridden and owner != cmd.browser_context;
     if (id.len == 0) {
         if (!peer_owns_override) {
@@ -421,8 +427,8 @@ test "cdp.Emulation: setTimezoneOverride ends with the browser context" {
     }
 
     const cdp = ctx.cdp();
-    const peer_id = try cdp.createBrowserContext();
-    const peer = cdp.findBrowserContext(peer_id).?;
+    const peer = try cdp.createBrowserContext();
+    const peer_id = peer.id;
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank", .browserContextId = peer_id } });
     try ctx.processMessage(.{ .id = 3, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     const peer_session = (try testing.firstTarget(peer)).session_id.?;
@@ -520,6 +526,30 @@ test "cdp.Emulation: setUserAgentOverride with valid user agent" {
     try ctx.expectSentResult(null, .{ .id = 1 });
 }
 
+test "cdp.Emulation: setUserAgentOverride with an empty user agent keeps the default" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-UA6" });
+    const http_client = ctx.cdp().defaultContext().?.session.http_client;
+    const default = http_client.getUserAgent();
+
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Emulation.setUserAgentOverride",
+        .params = .{ .userAgent = "CustomBot/1.0" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try testing.expectEqual("CustomBot/1.0", http_client.getUserAgent());
+
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Emulation.setUserAgentOverride",
+        .params = .{ .userAgent = "", .acceptLanguage = "sv-SE" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(default, http_client.getUserAgent());
+}
+
 test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
     testing.expectLog(&.{.cdp});
 
@@ -534,7 +564,7 @@ test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
     });
 
     try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
+    try testing.expectEqual(null, ctx.cdp().defaultContext().?.session.http_client.user_agent_override);
 }
 
 test "cdp.Emulation: setUserAgentOverride ignores mozilla case insensitive" {
@@ -551,7 +581,7 @@ test "cdp.Emulation: setUserAgentOverride ignores mozilla case insensitive" {
     });
 
     try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
+    try testing.expectEqual(null, ctx.cdp().defaultContext().?.session.http_client.user_agent_override);
 }
 
 test "cdp.Emulation: setUserAgentOverride rejects non-printable characters" {
@@ -609,7 +639,7 @@ test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.langua
     });
     try ctx.expectSentResult(null, .{ .id = 1 });
     try expectJs(frame, "navigator.language === 'de-DE' && navigator.languages.join() === 'de-DE,de,en'");
-    try std.testing.expectEqualStrings("de-DE,de;q=0.9, en;q=0.8", ctx.cdp().browser_context.?.session.http_client.getAcceptLanguage());
+    try std.testing.expectEqualStrings("de-DE,de;q=0.9, en;q=0.8", ctx.cdp().defaultContext().?.session.http_client.getAcceptLanguage());
 
     // A Mozilla user agent is refused, the language still applies.
     try ctx.processMessage(.{
@@ -619,7 +649,7 @@ test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.langua
     });
     try ctx.expectSentResult(null, .{ .id = 2 });
     try expectJs(frame, "navigator.language === 'fr-FR' && navigator.languages.length === 1");
-    try std.testing.expectEqualStrings("CustomBot/2.0", ctx.cdp().browser_context.?.session.http_client.getUserAgent());
+    try std.testing.expectEqualStrings("CustomBot/2.0", ctx.cdp().defaultContext().?.session.http_client.getUserAgent());
 
     try ctx.processMessage(.{
         .id = 3,
@@ -741,7 +771,7 @@ test "cdp.Emulation: context disposal clears viewport overrides" {
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = "BID-EMULATION-OLD" } });
     try ctx.expectSentResult(null, .{ .id = 4 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     const fresh = try ctx.loadBrowserContext(.{ .id = "BID-EMULATION-NEW", .url = "cdp/dom1.html" });
     try testing.expectEqual(null, fresh.session.viewport_override);

@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 const Mime = @import("../Mime.zig");
 const Page = @import("../Page.zig");
+const PageGroup = @import("../PageGroup.zig");
 
 const Writer = std.Io.Writer;
 const Execution = js.Execution;
@@ -92,20 +93,33 @@ pub fn init(parts_: ?js.Value, opts_: ?js.Value, exec: *const Execution) !*Blob 
     return self;
 }
 
-pub fn collectParts(value: js.Value, exec: *const Execution) !?[]const []const u8 {
+/// A part of a `Blob` or `File` being constructed.
+pub const Part = union(enum) {
+    /// A string, or another Blob's bytes.
+    bytes: []const u8,
+    /// Page code runs after a part is collected (the rest of the parts'
+    /// iterator, the options' getters, a File's name) and can detach or resize
+    /// the buffer. So its bytes are only read by buildValue.
+    buffer: js.AllowSharedBufferSource,
+};
+
+pub fn collectParts(value: js.Value, exec: *const Execution) !?[]const Part {
     if (value.isUndefined()) {
         return null;
     }
     const it = (try value.iterator()) orelse return error.TypeError;
 
-    var parts: std.ArrayList([]const u8) = .empty;
+    var parts: std.ArrayList(Part) = .empty;
     while (try it.next()) |part| {
-        try parts.append(exec.call_arena, try part.toStringSmart());
+        try parts.append(exec.call_arena, if (part.isArrayBuffer() or part.isArrayBufferView())
+            .{ .buffer = .{ .value = part } }
+        else
+            .{ .bytes = try part.toStringSmart() });
     }
     return parts.items;
 }
 
-pub fn buildValue(parts_: ?[]const []const u8, opts: InitOptions, exec: *const Execution) !Blob {
+pub fn buildValue(parts_: ?[]const Part, opts: InitOptions, exec: *const Execution) !Blob {
     const use_native_endings = blk: {
         if (std.mem.eql(u8, opts.endings, "native")) {
             break :blk true;
@@ -120,9 +134,14 @@ pub fn buildValue(parts_: ?[]const []const u8, opts: InitOptions, exec: *const E
         const parts = parts_ orelse {
             break :blk .{ "", try exec.getPinnedArena(.tiny, "Blob") };
         };
+        const chunks = try exec.call_arena.alloc([]const u8, parts.len);
         var len: usize = 0;
-        for (parts) |part| {
-            len += part.len;
+        for (parts, chunks) |part, *chunk| {
+            chunk.* = switch (part) {
+                .bytes => |b| b,
+                .buffer => |b| b.bytes(),
+            };
+            len += chunk.len;
         }
         // +256, ~struct overhead, mime dupe, ...
         const arena = try exec.getPinnedArena(len + 256, "blob");
@@ -130,8 +149,8 @@ pub fn buildValue(parts_: ?[]const []const u8, opts: InitOptions, exec: *const E
         const buf = try arena.alloc(u8, len);
         var w: Writer = .fixed(buf);
 
-        for (parts) |part| {
-            try writePartWithEndings(part, use_native_endings, &w);
+        for (chunks) |chunk| {
+            try writePartWithEndings(chunk, use_native_endings, &w);
         }
         break :blk .{ w.buffered(), arena };
     };
@@ -199,12 +218,12 @@ pub fn initFromContentType(data: []const u8, content_type: []const u8, exec: *co
     return self;
 }
 
-pub fn deinit(self: *Blob, _: *Page) void {
+pub fn deinit(self: *Blob, _: *PageGroup) void {
     self._arena.release();
 }
 
-pub fn releaseRef(self: *Blob, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *Blob, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *Blob) void {
@@ -476,6 +495,6 @@ test "Blob: a pinned arena reaches the browser's account and is given back" {
     try testing.expect(browser.arena_account.pending >= data.len);
 
     // The finalizer path hands every reported byte back.
-    blob.deinit(page);
+    blob.deinit(page.group);
     try testing.expectEqual(0, browser.arena_account.pending);
 }

@@ -99,7 +99,7 @@ _document_frame_id: u32,
 // Event management for non-DOM targets in worker context
 _event_manager: EventManagerBase,
 
-// Links in page.worker_scopes
+// Links in PageGroup.worker_scopes
 _page_node: std.DoublyLinkedList.Node = .{},
 
 // Handles module imports (static + dynamic). No parser integration since
@@ -210,7 +210,7 @@ pub fn init(
     // features like BroadcastChannel can reach across the page/worker boundary.
     try self.js.setOrigin(self.origin);
 
-    self.page.worker_scopes.append(&self._page_node);
+    self.page.group.worker_scopes.append(&self._page_node);
     return leaf;
 }
 
@@ -219,7 +219,7 @@ pub fn deinit(self: *WorkerGlobalScope) void {
     const session = page.session;
     const browser = session.browser;
 
-    page.worker_scopes.remove(&self._page_node);
+    page.group.worker_scopes.remove(&self._page_node);
     session.http_client.abortOwner(&self._http_owner);
 
     // Close this worker's MessagePorts before the context dies: this severs
@@ -357,7 +357,7 @@ pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, pro
     }, self.page)).asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(self.page);
+    defer event.releaseRef(self.page.group);
 
     try self.dispatch(target, event, .{});
     return event._prevent_default;
@@ -434,13 +434,21 @@ fn importScript(self: *WorkerGlobalScope, arena: Allocator, url: [:0]const u8) !
     ls.local.runMacrotasks();
 }
 
+// See Window.reportError.
 pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
-    // See Window.reportError: an exception thrown while reporting isn't reported.
+    return self.reportException(.{ .value = err });
+}
+
+// See Window.reportException.
+pub fn reportException(self: *WorkerGlobalScope, thrown: JS.Thrown) !void {
+    const err = thrown.value;
+
+    // See Window.reportException: an exception thrown while reporting isn't reported.
     if (self._reporting_error) {
         return;
     }
 
-    // See Window.reportError: keeps the call_arena alive while reporting.
+    // See Window.reportException: keeps the call_arena alive while reporting.
     const call_depth = self.js.call_depth;
     self.js.call_depth = call_depth + 1;
     defer self.js.call_depth = call_depth;
@@ -451,7 +459,7 @@ pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
     self._reporting_error = true;
     defer self._reporting_error = false;
 
-    const location = err.errorLocation(err.local.call_arena) catch JS.Value.ErrorLocation{};
+    const location = thrown.errorLocation(err.local.call_arena) catch JS.Value.ErrorLocation{};
 
     const error_event = try ErrorEvent.initTrusted(comptime .wrap("error"), .{
         .@"error" = try err.persist(),
@@ -466,7 +474,7 @@ pub fn reportError(self: *WorkerGlobalScope, err: JS.Value) !void {
     const event = error_event.asEvent();
     // Keep the event alive past dispatch so we can read _prevent_default.
     event.acquireRef();
-    defer event.releaseRef(self.page);
+    defer event.releaseRef(self.page.group);
 
     // onerror is called with the event's fields (see Listener.run).
     try self.dispatch(self.asEventTarget(), event, .{});

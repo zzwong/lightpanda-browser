@@ -268,6 +268,14 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return systemOne(req, req_allocator);
     }
 
+    if (std.mem.eql(u8, path, "/xhr/invalid_content_type")) {
+        return req.respond("{\"over\":\"9000!!!\"}", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json, charset=utf-8" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/xhr/redirect")) {
         return req.respond("", .{
             .status = .found,
@@ -868,6 +876,16 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.eql(u8, path, "/styles/images.css") or std.mem.eql(u8, path, "/styles/copy/images.css")) {
+        // css/computed_cascade.html: a relative url() is the sheet's. The
+        // copy: css/shadow_sheet_url.html, the same rules at another url
+        return req.respond(".ext-bg { background-image: url(rel.png); } .ext-bg-short { background: url('../up.png') no-repeat; }", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/css" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/styles/visibility.css")) {
         // Used by css/external_stylesheet.html — drives the visibility
         // cascade through StyleManager via Frame.loadExternalStylesheet
@@ -986,6 +1004,58 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return req.respond(body.items, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/css" },
+            },
+        });
+    }
+
+    // startsWith: a query string gives a distinct URL.
+    if (std.mem.startsWith(u8, path, "/media/30s.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_faststart.mp4"), "video/mp4", true);
+    }
+    if (std.mem.startsWith(u8, path, "/media/30s.webm")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s.webm"), "video/webm", true);
+    }
+    // Its moov is after more media data than one request reads.
+    if (std.mem.startsWith(u8, path, "/media/moov_last.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_moov_last.mp4"), "video/mp4", true);
+    }
+    if (std.mem.startsWith(u8, path, "/media/redirect.mp4")) {
+        return req.respond("", .{
+            .status = .found,
+            .extra_headers = &.{
+                .{ .name = "Location", .value = "/media/moov_last.mp4?redirected" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/no_range.mp4")) {
+        return respondRange(req, @embedFile("browser/tests/fixtures/media/30s_moov_last.mp4"), "video/mp4", false);
+    }
+    if (std.mem.startsWith(u8, path, "/media/page.mp4")) {
+        return req.respond("<!DOCTYPE html><p>not a video", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/error.mp4")) {
+        return req.respond("{\"error\":\"stream unavailable\"}", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "application/json" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/live.m3u8")) {
+        return req.respond("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nsegment0.ts\n", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
+            },
+        });
+    }
+    if (std.mem.startsWith(u8, path, "/media/404")) {
+        return req.respond("not here", .{
+            .status = .not_found,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
             },
         });
     }
@@ -1663,4 +1733,37 @@ fn pickOption(arena: std.mem.Allocator, options: std.json.ObjectMap, hint: ?[]co
         if (std.ascii.findIgnoreCase(described, wanted) != null) return key;
     }
     return null;
+}
+
+// A `Range: bytes=a-b` request gets a 206 with that slice, when `ranges`.
+fn respondRange(req: *std.http.Server.Request, body: []const u8, content_type: []const u8, ranges: bool) !void {
+    var range: ?[]const u8 = null;
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "range")) range = h.value;
+    }
+    const spec = range orelse "";
+    if (ranges == false or std.mem.startsWith(u8, spec, "bytes=") == false) {
+        return req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = content_type },
+            },
+        });
+    }
+    const dash = std.mem.findScalar(u8, spec, '-') orelse return error.BadRange;
+    const start = try std.fmt.parseInt(usize, spec["bytes=".len..dash], 10);
+    const last = if (dash + 1 < spec.len) try std.fmt.parseInt(usize, spec[dash + 1 ..], 10) else body.len - 1;
+    if (start >= body.len) {
+        return req.respond("", .{ .status = .range_not_satisfiable });
+    }
+    const end = @min(last + 1, body.len);
+    var buf: [64]u8 = undefined;
+    const content_range = try std.mem.print(&buf, "bytes {d}-{d}/{d}", .{ start, end - 1, body.len });
+    return req.respond(body[start..end], .{
+        .status = .partial_content,
+        .extra_headers = &.{
+            .{ .name = "Content-Type", .value = content_type },
+            .{ .name = "Content-Range", .value = content_range },
+        },
+    });
 }

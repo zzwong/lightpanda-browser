@@ -42,22 +42,15 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 
 // The Log domain is per session, as in Chrome: entries go to the sessions
 // that enabled it. Without a page target there is nothing to report.
-fn attachedSession(cmd: *CDP.Command) ?*CDP.BrowserContext.AttachedSession {
-    const bc = cmd.browser_context orelse return null;
-    const target = cmd.target() catch return null;
-    const session_id = cmd.routing_session_id orelse target.session_id orelse return null;
-    return bc.attached_sessions.get(session_id);
-}
-
 fn enable(cmd: *CDP.Command) !void {
-    if (attachedSession(cmd)) |attached| {
+    if (cmd.attachedSession()) |attached| {
         try attached.target.logEnable(attached);
     }
     return cmd.sendResult(null, .{});
 }
 
 fn disable(cmd: *CDP.Command) !void {
-    if (attachedSession(cmd)) |attached| {
+    if (cmd.attachedSession()) |attached| {
         attached.target.logDisable(attached);
     }
     return cmd.sendResult(null, .{});
@@ -84,8 +77,8 @@ fn send(target: *CDP.Target, session_id: []const u8, transfer: *const Transfer, 
 }
 
 pub fn sendWarning(cmd: *CDP.Command, text: []const u8) !void {
-    const attached = attachedSession(cmd) orelse return;
-    if (attached.log_enabled == false) {
+    const attached = cmd.attachedSession() orelse return;
+    if (!attached.domains.contains(.log)) {
         return;
     }
     return cmd.sendEvent("Log.entryAdded", .{ .entry = .{
@@ -357,7 +350,7 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null, &bc.cdp.link);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable", .sessionId = "SID-AUX" });
     try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-AUX" });
 
@@ -374,7 +367,7 @@ test "cdp.log: a refused override is reported to the session that sent it" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
-    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null);
+    _ = try bc.attachSession(try testing.firstTarget(bc), "SID-AUX", null, &bc.cdp.link);
     try ctx.processMessage(.{ .id = 1, .method = "Log.enable" });
     try ctx.processMessage(.{ .id = 2, .method = "Log.enable", .sessionId = "SID-AUX" });
 

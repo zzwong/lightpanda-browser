@@ -258,6 +258,23 @@ fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
     };
 }
 
+// The session that enabled Fetch detached or disabled it. Like Chrome, each
+// request it paused goes on as if it had never been intercepted. Fetch is
+// already off, so none of them pauses again here.
+pub fn releaseIntercepts(target: *CDP.Target) void {
+    const client = target.session.http_client;
+    while (target.intercept_state.waiting.pop()) |entry| {
+        const transfer = pausedTransfer(client, entry.value) orelse continue;
+        const released = switch (transfer.state.parked) {
+            .intercept_request => client.continueIntercepted(transfer),
+            .intercept_response => client.continueInterceptedResponse(transfer),
+            .intercept_auth => client.cancelAuthChallenge(transfer),
+            .cors, .robots => unreachable,
+        };
+        released catch |err| log.err(.cdp, "release intercept", .{ .id = entry.value, .err = err });
+    }
+}
+
 fn continueResponse(cmd: *CDP.Command) !void {
     const target = try cmd.target();
     const params = (try cmd.params(struct {
@@ -422,29 +439,14 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
         .response = params.authChallengeResponse.response,
     });
 
-    if (params.authChallengeResponse.response != .ProvideCredentials) {
-        // Like Chrome: give up on the challenge and let the page see the
-        // 401/407 that raised it.
-        try client.cancelAuthChallenge(transfer);
-        return cmd.sendResult(null, .{});
-    }
-
-    {
-        // The transfer is still parked here; if building the credentials
-        // fails, release it. Scoped so the errdefer does NOT cover
-        // continueTransfer (which owns its failures).
-        errdefer transfer.abortAuthChallenge();
-        transfer.updateCredentials(try transfer.arena.allocator().printSentinel(
-            "{s}:{s}",
-            .{
-                params.authChallengeResponse.username,
-                params.authChallengeResponse.password,
-            },
-            0,
-        ));
-    }
-
-    try client.continueTransfer(transfer);
+    // Like Chrome, Default and CancelAuth give up on the challenge and let
+    // the page see the 401/407 that raised it.
+    const response = params.authChallengeResponse;
+    const credentials: ?http.AuthCredentials = if (response.response == .ProvideCredentials)
+        .{ .username = response.username, .password = response.password }
+    else
+        null;
+    try client.answerAuthChallenge(transfer, credentials);
     return cmd.sendResult(null, .{});
 }
 
@@ -707,6 +709,7 @@ pub const InterceptState = struct {
             .script, .worker => .Script,
             .stylesheet => .Stylesheet,
             .image => .Image,
+            .audio, .video => .Media,
             .text_track => .TextTrack,
             .beacon => .Ping,
             .download => .Other,
@@ -779,7 +782,7 @@ test "cdp.Fetch: interception events belong to the enabling session" {
         .target_id = "TID-000000000B".*,
     });
     const target = try testing.firstTarget(bc);
-    _ = try bc.attachSession(target, "SID-AUX", null);
+    _ = try bc.attachSession(target, "SID-AUX", null, &bc.cdp.link);
 
     try ctx.processMessage(.{
         .id = 1,
@@ -1479,6 +1482,44 @@ test "cdp.Fetch: closing the browser context releases a response-stage pause" {
     try testing.expectEqual(false, probe.done);
 }
 
+// Like Chrome: once the session that enabled Fetch detaches or disables it, a
+// request paused at either stage goes on as if it had never been intercepted.
+fn expectPauseReleasedBy(command: anytype) !void {
+    for ([_][]const u8{ "Request", "Response" }) |stage| {
+        var ctx = try testing.context();
+        defer ctx.deinit();
+        const bc = try ctx.loadBrowserContext(.{ .id = "BID-RP", .session_id = "SID-RP" });
+        try ctx.processMessage(.{
+            .id = 1,
+            .method = "Fetch.enable",
+            .params = .{ .patterns = .{.{ .urlPattern = "*", .requestStage = stage }} },
+        });
+        try ctx.expectSentResult(null, .{ .id = 1 });
+
+        var probe: ResponseStageProbe = .{};
+        defer probe.deinit();
+        try probe.start(bc, "http://127.0.0.1:9582/xhr");
+        try ResponseStageProbe.tickUntilPaused(bc, 1);
+        try ctx.expectSentEvent("Fetch.requestPaused", .{ .requestId = "INT-0000000001" }, .{ .session_id = "SID-RP" });
+
+        try ctx.processMessage(command);
+        try ctx.expectSentResult(null, .{ .id = 2 });
+
+        try probe.tickUntilSettled(bc);
+        try testing.expectEqual(null, probe.err);
+        try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
+        try testing.expectEqual(0, bc.session.http_client.intercepted);
+    }
+}
+
+test "cdp.Fetch: detaching the session that enabled Fetch releases its paused requests" {
+    try expectPauseReleasedBy(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-RP" } });
+}
+
+test "cdp.Fetch: Fetch.disable releases the paused requests" {
+    try expectPauseReleasedBy(.{ .id = 2, .method = "Fetch.disable" });
+}
+
 fn enableAuthHandling(ctx: anytype) !void {
     try ctx.processMessage(.{
         .id = 1,
@@ -1519,7 +1560,7 @@ test "cdp.Fetch: a 401 without WWW-Authenticate is delivered, not an auth challe
     try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
-fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
+fn expectAuthDeclinedDeliversResponse(decline: anytype) !void {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-AU", .session_id = "SID-AU" });
@@ -1537,14 +1578,11 @@ fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
     try ctx.expectSentEvent("Fetch.authRequired", .{
         .requestId = "INT-0000000002",
         .request = .{ .url = "http://127.0.0.1:9582/xhr/401" },
-        .authChallenge = .{ .source = "Server", .scheme = "basic" },
+        .authChallenge = .{ .source = "Server", .scheme = "basic", .realm = "test" },
     }, .{ .session_id = "SID-AU" });
     try testing.expectEqual(false, probe.done);
 
-    try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
-        .requestId = "INT-0000000002",
-        .authChallengeResponse = .{ .response = response },
-    } });
+    try ctx.processMessage(decline);
     try ctx.expectSentResult(null, .{ .id = 3 });
 
     // Like Chrome, declining the challenge delivers the original response.
@@ -1557,11 +1595,21 @@ fn expectAuthDeclinedDeliversResponse(response: []const u8) !void {
 }
 
 test "cdp.Fetch: continueWithAuth Default delivers the 401" {
-    try expectAuthDeclinedDeliversResponse("Default");
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
+        .requestId = "INT-0000000002",
+        .authChallengeResponse = .{ .response = "Default" },
+    } });
 }
 
 test "cdp.Fetch: continueWithAuth CancelAuth delivers the 401" {
-    try expectAuthDeclinedDeliversResponse("CancelAuth");
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{
+        .requestId = "INT-0000000002",
+        .authChallengeResponse = .{ .response = "CancelAuth" },
+    } });
+}
+
+test "cdp.Fetch: detaching the session that enabled Fetch declines its auth challenges" {
+    try expectAuthDeclinedDeliversResponse(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-AU" } });
 }
 
 test "cdp.Fetch: continueWithAuth ProvideCredentials retries, a declined retry delivers the 401" {
@@ -1626,7 +1674,7 @@ fn expectAuthThenRedirect(url: [:0]const u8, source: []const u8, expected: []con
     try ResponseStageProbe.tickUntilPaused(bc, 1);
     try ctx.expectSentEvent("Fetch.authRequired", .{
         .requestId = "INT-0000000002",
-        .authChallenge = .{ .source = source },
+        .authChallenge = .{ .source = source, .realm = "test" },
     }, .{ .session_id = "SID-AU" });
 
     try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueWithAuth", .params = .{

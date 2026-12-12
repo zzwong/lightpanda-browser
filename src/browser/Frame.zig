@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const JS = @import("js/js.zig");
 const Mime = @import("Mime.zig");
 const Page = @import("Page.zig");
+const PageGroup = @import("PageGroup.zig");
 const Factory = @import("Factory.zig");
 const Session = @import("Session.zig");
 const DocumentRegistry = @import("DocumentRegistry.zig");
@@ -40,7 +41,6 @@ const css_charset = @import("css/charset.zig");
 const referrer = @import("referrer.zig");
 const Blob = @import("webapi/Blob.zig");
 const FormData = @import("webapi/net/FormData.zig");
-const FileList = @import("webapi/FileList.zig");
 const MediaQueryList = @import("webapi/css/MediaQueryList.zig");
 const Node = @import("webapi/Node.zig");
 const Event = @import("webapi/Event.zig");
@@ -62,6 +62,7 @@ const Worker = @import("webapi/Worker.zig");
 const TreeWalker = @import("webapi/TreeWalker.zig");
 const MessagePort = @import("webapi/MessagePort.zig");
 const CSSStyleSheet = @import("webapi/css/CSSStyleSheet.zig");
+const StyleSheetList = @import("webapi/css/StyleSheetList.zig");
 const CustomElementDefinition = @import("webapi/CustomElementDefinition.zig");
 const PageTransitionEvent = @import("webapi/event/PageTransitionEvent.zig");
 const SubmitEvent = @import("webapi/event/SubmitEvent.zig");
@@ -108,6 +109,10 @@ _history_document_id: u32,
 
 page: *Page,
 
+// `page.group`, one load shorter: the layout memo checks read its versions on
+// every style lookup.
+page_group: *PageGroup,
+
 _session: *Session,
 
 // Node.getDocument is called a lot. Reference this here, from the Browser, to
@@ -123,10 +128,6 @@ _parse_mode: enum { document, fragment, document_write } = .document,
 // Range.createContextualFragment(), whose scripts DO run when the fragment is
 // inserted into a document
 _fragment_scripts_runnable: bool = false,
-
-// FileLists owned by `<input type=file>` elements. Each holds refs on its
-// File objects (reference counted via their Blob proto); released at teardown.
-_file_lists: std.ArrayList(*FileList) = .empty,
 
 // List of Documents which called document.open() and potentially need to have
 // the parser freed.
@@ -156,8 +157,8 @@ _http_owner: HttpClient.Owner,
 
 // List of active live ranges (for mutation updates per DOM spec)
 _live_ranges: std.DoublyLinkedList = .{},
-// Live NodeIterators for the DOM pre-removing steps. Iterators are
-// factory-allocated (frame lifetime) and never unlinked.
+// Live NodeIterators for the DOM pre-removing steps. An iterator unlinks
+// itself when it is collected.
 _live_node_iterators: std.DoublyLinkedList = .{},
 
 // List of open BroadcastChannels, used to route postMessage between same-named
@@ -368,7 +369,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     const local_arena = try session.getArena(.medium, "local_arena");
     errdefer local_arena.release();
 
-    const factory = &page.factory;
+    const factory = page.factory;
     const document = (try factory.document(Node.Document.HTMLDocument{
         ._proto = undefined,
     })).asDocument();
@@ -380,6 +381,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         .js = undefined,
         .main_js = undefined,
         .page = page,
+        .page_group = page.group,
         .page_arena = page_arena,
         .parent = parent,
         .document = document,
@@ -399,7 +401,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         ._style_manager = undefined,
         ._script_manager = undefined,
         ._ce_reactions = .{ .allocator = page_arena },
-        ._event_manager = EventManager.init(&page.event_listeners, self),
+        ._event_manager = EventManager.init(&page.group.event_listeners, self),
         ._http_owner = undefined,
     };
     self._queued_events = &self._queued_events_1;
@@ -451,7 +453,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     errdefer self._script_manager.deinit();
 
     self.js = try browser.env.createContext(self, .{
-        .identity = &page.identity,
+        .identity = &page.group.identity,
         .identity_arena = page_arena,
         .call_arena = self.call_arena,
         .local_arena = self.local_arena,
@@ -467,7 +469,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     location.acquireRef();
     self.window._location = location;
 
-    lp.assert(document._page == page, "unexpected document page", .{});
+    lp.assert(document._page_group == page.group, "unexpected document page group", .{});
     document._frame = self;
 
     if (comptime lp.IS_TEST == false) {
@@ -543,16 +545,10 @@ pub fn deinit(self: *Frame) void {
         // Release all objects we're referencing
         page.revokeBlobUrlsFor(self._frame_id);
 
-        for (self._file_lists.items) |file_list| {
-            for (file_list._files) |file| {
-                file._proto.releaseRef(page);
-            }
-        }
+        observers.deinit(self, page.group);
 
-        observers.deinit(self, page);
-
-        self.window.deinit(page);
-        page.event_listeners.removeTarget(self.window.asEventTarget());
+        self.window.deinit(page.group);
+        page.group.event_listeners.removeTarget(self.window.asEventTarget());
     }
 
     const browser = page.session.browser;
@@ -805,7 +801,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         const location = try Location.init(self.url, self);
         location.acquireRef();
         // We're not holding a ref to old location anymore.
-        self.window._location.releaseRef(self.page);
+        self.window._location.releaseRef(self.page_group);
         self.window._location = location;
 
         if (is_blob) {
@@ -837,7 +833,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         // Content injection
         if (is_blob) {
             const blob = blk: {
-                if (self.page.blob_urls.get(request_url)) |entry| break :blk entry.blob;
+                if (self.page_group.blob_urls.get(request_url)) |entry| break :blk entry.blob;
                 log.debug(.js, "invalid blob", .{ .url = request_url });
                 return error.BlobNotFound;
             };
@@ -1185,7 +1181,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
 
         const location = try Location.init(target.url, target);
         location.acquireRef();
-        target.window._location.releaseRef(target.page);
+        target.window._location.releaseRef(target.page_group);
         target.window._location = location;
 
         session.notification.dispatch(.frame_navigated_within_document, &.{
@@ -1230,7 +1226,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
 
         const location = try Location.init(target.url, target);
         location.acquireRef();
-        target.window._location.releaseRef(target.page);
+        target.window._location.releaseRef(target.page_group);
         target.window._location = location;
 
         session.notification.dispatch(.frame_navigated_within_document, &.{
@@ -1411,9 +1407,9 @@ pub fn abortTransfers(self: *Frame) void {
     http_client.abortOwner(&self._http_owner);
 }
 
-// Frame was removed from the document, or a popup is closed. Since the window
-// and frame can still be referenced (in Zig and in JS), it isn't a complete
-// teardown, but we do need it to stop running.
+// Frame was removed from the document. Since the window and frame can still be
+// referenced (in Zig and in JS), it isn't a complete teardown, but we do need
+// it to stop running.
 pub fn discard(self: *Frame) !void {
     const page = self.page;
     try page.closed_frames.ensureUnusedCapacity(page.arena, 1);
@@ -1439,25 +1435,20 @@ pub fn discard(self: *Frame) !void {
             .parent_id = parent._frame_id,
             .frame_id = self._frame_id,
         });
-    } else if (std.mem.findScalar(*Frame, page.popups.items, self)) |idx| {
-        // this was a popup
-        _ = page.popups.swapRemove(idx);
     }
     self._parent_notified = true;
 
-    const window = self.window;
-    for (page.popups.items) |popup| {
-        if (popup.window._opener == window) {
-            popup.window._opener = null;
-        }
-    }
-    if (page.frame.window._opener == window) {
-        page.frame.window._opener = null;
-    }
-
+    page.group.forgetOpener(self.window);
     self.neuter();
     self.abortTransfers();
     page.closed_frames.appendAssumeCapacity(self);
+}
+
+// The root frame of a popup whose window.close() ran: it stops running, but
+// its Window can still be used (see Session.closePopup).
+pub fn close(self: *Frame) void {
+    self.neuter();
+    self.abortTransfers();
 }
 
 fn neuter(self: *Frame) void {
@@ -1913,7 +1904,7 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
     // Init new location.
     const location = try Location.init(self.url, self);
     location.acquireRef();
-    self.window._location.releaseRef(self.page);
+    self.window._location.releaseRef(self.page_group);
     self.window._location = location;
 
     if (comptime lp.IS_DEBUG) {
@@ -1989,10 +1980,10 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, body: []const u8) !
         } orelse .unknown;
 
         // If the HTTP Content-Type header didn't specify a charset and this is HTML,
-        // prescan the first 1024 bytes for a <meta charset> declaration.
+        // look for a <meta charset> declaration.
         var html_prescan_found_charset = false;
         if (mime.content_type == .text_html and mime.is_default_charset) {
-            if (Mime.prescanCharset(body)) |charset| {
+            if (Mime.metaCharset(body)) |charset| {
                 html_prescan_found_charset = true;
                 if (charset.len <= 40) {
                     @memcpy(mime.charset[0..charset.len], charset);
@@ -2318,7 +2309,7 @@ fn errorPageNavigated(self: *Frame) !void {
 
     const location = try Location.init(self.url, self);
     location.acquireRef();
-    self.window._location.releaseRef(self.page);
+    self.window._location.releaseRef(self.page_group);
     self.window._location = location;
 
     var opts = self._navigated_options orelse return;
@@ -2545,13 +2536,9 @@ const OpenPopupOpts = struct {
     opener: ?*Window,
 };
 
-// Create a new top-level browsing context as a sibling of the root frame.
-// The popup shares the Page's arena, factory, and identity map, but has no
-// parent and is not attached to the frame tree — it lives in page.popups.
+// Opens a new top-level browsing context: a Page of its own (see
+// Session.openPopup).
 pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
-    const page = self.page;
-    const session = self._session;
-
     const resolved_url: [:0]const u8 = blk: {
         if (opts.url.len == 0) {
             break :blk "about:blank";
@@ -2572,37 +2559,12 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
         break :blk try URL.resolve(self.call_arena, frame_base, opts.url, .{ .encoding = self.charset });
     };
 
-    const popup = try page.arena.create(Frame);
-    errdefer page.arena.destroy(popup);
-
-    const frame_id = session.nextFrameId();
-    try Frame.init(popup, frame_id, page, .{});
-    errdefer popup.deinit();
-
-    // A popup is a top-level browsing context: it has its own session history.
-    try session.createNavigation(popup);
-    errdefer session.removeNavigation(frame_id);
-
-    popup.window._opener = opts.opener;
-
-    if (opts.name.len > 0 and
-        !std.ascii.eqlIgnoreCase(opts.name, "_blank") and
-        !std.ascii.eqlIgnoreCase(opts.name, "_self") and
-        !std.ascii.eqlIgnoreCase(opts.name, "_parent") and
-        !std.ascii.eqlIgnoreCase(opts.name, "_top"))
-    {
-        popup.window._name = try page.arena.dupe(u8, opts.name);
-    }
-
-    const popup_index = page.popups.items.len;
-    try page.popups.append(page.arena, popup);
-    // not impossible that navigate adds popups, so remove by index
-    errdefer _ = page.popups.swapRemove(popup_index);
-
-    popup.navigate(resolved_url, .{ .reason = .script, .initiator_origin = self.origin }) catch |err| {
-        log.debug(.frame, "popup navigate failure", .{ .url = resolved_url, .err = err });
-        return err;
-    };
+    const popup = try self._session.openPopup(self.page, .{
+        .url = resolved_url,
+        .name = opts.name,
+        .opener = opts.opener,
+        .initiator_origin = self.origin,
+    });
 
     // A bit hacky. The type of window we return depends on whether or not its
     // origin is the same as the opener. I believe that we're supposed to do
@@ -2687,11 +2649,6 @@ pub fn getElementByIdFromNode(node: *Node, id: []const u8) ?*Element {
 
 pub fn performance(self: *Frame) *Performance {
     return self.window._performance;
-}
-
-// Tracks a file input's FileList so its File refs are released at teardown.
-pub fn trackFileList(self: *Frame, file_list: *FileList) !void {
-    try self._file_lists.append(self.page_arena, file_list);
 }
 
 pub const QueuedEvent = struct {
@@ -2902,8 +2859,10 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     // `document.styleSheets`).
     const sheet = link._sheet orelse blk: {
         const new_sheet = try CSSStyleSheet.initWithOwner(element, self);
-        const sheets = try self.document.getStyleSheets(self);
-        try sheets.add(new_sheet, self);
+        // parser-created, not inserted yet: Link.Build.connected lists it
+        if (try StyleSheetList.forNode(element.asNode(), self)) |sheets| {
+            try sheets.add(new_sheet, self);
+        }
         link._sheet = new_sheet;
         break :blk new_sheet;
     };
@@ -3104,6 +3063,12 @@ pub fn adoptNodeTree(self: *Frame, node: *Node, old_owner: *Document, new_owner:
         // The shadow tree follows its host across documents: re-own it and
         // run its adopted reactions too (spec: shadow-including descendants).
         if (el.hostedShadowRoot(self)) |shadow_root| {
+            if (old_owner != new_owner and shadow_root._adopted_style_sheets.clear()) {
+                // the old cascade can hold their rules until it rebuilds
+                if (old_owner._frame) |old_frame| {
+                    old_frame._style_manager.sheetModified();
+                }
+            }
             try self.adoptNodeTree(shadow_root.asNode(), old_owner, new_owner);
         }
     }
@@ -3222,6 +3187,9 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
             if (old_id_map) |id_map| {
                 unregisterSubtreeIds(child, id_map);
             }
+            // and its sheets from the old root's list. They join the new
+            // one's in their Build.connected, when they're in place.
+            self.unlistMovedStyleSheets(child, old_root);
             // but it isn't a REAL disconnect (more like a move), so there's
             // nothing else to do, e.g. no disconnectedCallback
             return;
@@ -3275,7 +3243,6 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
             log.err(.bug, "build.disconnected", .{ .tag = el.getTag(), .err = err, .type = self._type, .url = self.url });
         };
 
-        // If a <style> element is being removed, remove its sheet from the list.
         // `self` is the calling frame — Node.removeChild passes its own — so
         // both the list and the rebuild belong to the element's frame, which is
         // the one holding the sheet in its cascade.
@@ -3283,46 +3250,85 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
         if (sheet_owner) |owner| {
             owner._style_manager.releaseSlot(el);
         }
-        if (el.is(Element.Html.Style)) |style| {
-            if (style._sheet) |sheet| {
-                removeStyleSheet(sheet_owner, sheet);
-                style._sheet = null;
-            }
-            // Unconditional: a <style> whose `type` changed lost its `_sheet`
-            // while the sheet stayed in the list (and so in the cascade).
+        releaseStyleSheet(el, old_root, sheet_owner);
+    }
+    self.disconnectShadowTrees(&shadow_roots);
+}
+
+fn unlistMovedStyleSheets(self: *Frame, subtree: *Node, old_root: *Node) void {
+    var tw = TreeWalker.Full.Elements.init(subtree, .{});
+    while (tw.next()) |el| {
+        const sheet = if (el.is(Element.Html.Style)) |style|
+            style._sheet orelse continue
+        else if (el.is(Element.Html.Link)) |link|
+            link._sheet orelse continue
+        else
+            continue;
+        removeStyleSheet(old_root, sheet);
+        sheet.rulesModified(self);
+    }
+}
+
+fn releaseStyleSheet(el: *Element, root: *Node, sheet_owner: ?*Frame) void {
+    if (el.is(Element.Html.Style)) |style| {
+        if (style._sheet) |sheet| {
+            removeStyleSheet(root, sheet);
+            style._sheet = null;
             if (sheet_owner) |owner| {
                 owner._style_manager.sheetModified();
             }
-        } else if (el.is(Element.Html.Link)) |link| {
-            // External stylesheet links registered via Frame.loadExternalStylesheet
-            // must be symmetrically deregistered on disconnect, or
-            // `document.styleSheets` accumulates phantom entries and the
-            // visibility cascade keeps honoring rules from removed links —
-            // exactly the SPA theme-switch pattern (append new sheet,
-            // remove old) the feature exists to serve.
-            if (link._sheet) |sheet| {
-                removeStyleSheet(sheet_owner, sheet);
-                link._sheet = null;
-                if (sheet_owner) |owner| {
-                    owner._style_manager.sheetModified();
-                }
+        }
+    } else if (el.is(Element.Html.Link)) |link| {
+        if (link._sheet) |sheet| {
+            removeStyleSheet(root, sheet);
+            link._sheet = null;
+            if (sheet_owner) |owner| {
+                owner._style_manager.sheetModified();
             }
         }
     }
-    self.disconnectShadowIFrames(&shadow_roots);
 }
 
-fn removeStyleSheet(owner: ?*Frame, sheet: *CSSStyleSheet) void {
-    const frame = owner orelse return;
-    const sheets = frame.document._style_sheets orelse return;
-    sheets.remove(sheet);
+fn removeStyleSheet(root: *Node, sheet: *CSSStyleSheet) void {
+    const sheets = if (root.is(ShadowRoot)) |shadow|
+        shadow._style_sheets
+    else if (root.is(Document)) |doc|
+        doc._style_sheets
+    else
+        null;
+    (sheets orelse return).remove(sheet);
 }
 
-fn disconnectShadowIFrames(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot)) void {
+// What's in the shadow trees hanging off a removed subtree, which the
+// TreeWalker doesn't enter: iframes unload, and <style> and <link> sheets
+// leave their shadow root's list.
+fn disconnectShadowTrees(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot)) void {
     var iframes: std.ArrayList(*Node) = .empty;
-    self.collectShadowIFrames(shadow_roots, &iframes) catch |err| {
-        log.err(.bug, "shadow.disconnect", .{ .err = err, .type = self._type, .url = self.url });
-    };
+    var i: usize = 0;
+    while (i < shadow_roots.items.len) : (i += 1) {
+        const shadow = shadow_roots.items[i];
+        self.adoptedSheetsMoved(shadow);
+        var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow.asNode(), .{});
+        while (tw.next()) |el| {
+            if (el.is(IFrame) != null) {
+                iframes.append(self.call_arena, el.asNode()) catch |err| {
+                    log.err(.bug, "shadow.disconnect", .{ .err = err, .type = self._type, .url = self.url });
+                };
+            } else if (el.is(Element.Html.Style) != null or el.is(Element.Html.Link) != null) {
+                releaseStyleSheet(el, shadow.asNode(), el.ownerFrame(self));
+                if (el.is(Element.Html.Link) != null) {
+                    // drops its pending load/error event
+                    Element.Html.Link.Build.disconnected(el, self) catch {};
+                }
+            }
+            if (el.hostedShadowRoot(self)) |inner| {
+                shadow_roots.append(self.call_arena, inner) catch |err| {
+                    log.err(.bug, "shadow.disconnect", .{ .err = err, .type = self._type, .url = self.url });
+                };
+            }
+        }
+    }
+    // after the walk: unloading runs script
     for (iframes.items) |node| {
         const el = node.as(Element);
         IFrame.Build.disconnected(el, self) catch |err| {
@@ -3331,15 +3337,27 @@ fn disconnectShadowIFrames(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoo
     }
 }
 
-// TreeWalker doesn't enter a shadow trees. So when we connect/disconnect a
-// subtree, this function lets us reach through it. `shadow_roots` is a list
-// to visit (and we might discover new ones while visiting those).
-fn collectShadowIFrames(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot), out: *std.ArrayList(*Node)) !void {
+// A shadow root's adopted sheets join or leave its document's cascade with its host.
+fn adoptedSheetsMoved(self: *Frame, shadow: *ShadowRoot) void {
+    if (shadow._adopted_style_sheets.items().len == 0) {
+        return;
+    }
+    if (shadow._host.ownerFrame(self)) |owner| {
+        owner._style_manager.sheetModified();
+    }
+}
+
+// TreeWalker doesn't enter shadow trees. So when we connect a subtree, this
+// function lets us reach through it. `shadow_roots` is a list to visit (and we
+// might discover new ones while visiting those).
+fn collectShadowReady(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot), out: *std.ArrayList(*Node)) !void {
     var i: usize = 0;
     while (i < shadow_roots.items.len) : (i += 1) {
+        self.adoptedSheetsMoved(shadow_roots.items[i]);
         var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow_roots.items[i].asNode(), .{});
         while (tw.next()) |el| {
-            if (el.is(IFrame) != null) {
+            // Not its scripts: those aren't run from here
+            if (el.is(IFrame) != null or el.is(Element.Html.Style) != null or el.is(Element.Html.Link) != null) {
                 try out.append(self.call_arena, el.asNode());
             }
             if (el.hostedShadowRoot(self)) |shadow| {
@@ -3527,7 +3545,7 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
         }
     }
 
-    if (self.page.element_shadow_roots.count() != 0) {
+    if (self.page_group.element_shadow_roots.count() != 0) {
         // html5ever wraps fragment parses in a temporary <html> element that
         // gets unwrapped later; it must not take part in slot assignment.
         const in_fragment_parse = from_parser and self._parse_mode == .fragment;
@@ -3823,7 +3841,7 @@ fn updateRangesForNodeRemoval(self: *Frame, parent: *Node, child: *Node, child_i
 // Runs the "ready" work for an inserted node and, when it's an element with
 // children, for its descendants in tree order: appending a subtree
 // containing scripts must execute them all, after the whole insertion.
-fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
+pub fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
     if (node._type != .element) {
         return self.nodeIsReady(false, node);
     }
@@ -3837,15 +3855,28 @@ fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
     var shadow_roots: std.ArrayList(*ShadowRoot) = .empty;
     var tw = TreeWalker.Full.Elements.init(node, .{});
     while (tw.next()) |el| {
-        try elements.append(self.call_arena, el.asNode());
+        if (hasReadyWork(el.asNode())) {
+            try elements.append(self.call_arena, el.asNode());
+        }
         if (el.hostedShadowRoot(self)) |shadow| {
             try shadow_roots.append(self.call_arena, shadow);
         }
     }
-    try self.collectShadowIFrames(&shadow_roots, &elements);
+    try self.collectShadowReady(&shadow_roots, &elements);
     for (elements.items) |el| {
         try self.nodeIsReady(false, el);
     }
+}
+
+// Most inserted nodes have no ready work, so we can skip them early and avoid
+// some of the insered code (e.g. isConnected).
+fn hasReadyWork(node: *Node) bool {
+    const el = node.is(Element) orelse return false;
+    return switch (el.getTag()) {
+        // base: its Build.connected
+        .script, .iframe, .meta, .link, .style, .base => true,
+        else => false,
+    };
 }
 
 fn nodeIsReady(self: *Frame, comptime from_parser: bool, node: *Node) !void {
@@ -3872,14 +3903,15 @@ fn nodeIsReady(self: *Frame, comptime from_parser: bool, node: *Node) !void {
     // Scripts, iframes, links and styles activate on becoming connected;
     // appending them to a detached parent does nothing (they run/load later
     // if the subtree gets inserted into the document).
-    if (node._type == .element) {
-        if (comptime from_parser) {
-            if (node.getDocument(self)._frame == null) {
-                return;
-            }
-        } else if (!node.isConnected()) {
+    if (hasReadyWork(node) == false) {
+        return;
+    }
+    if (comptime from_parser) {
+        if (node.getDocument(self)._frame == null) {
             return;
         }
+    } else if (!node.isConnected()) {
+        return;
     }
 
     // Build.connected, JS side. The parser calls it in _insertNodeRelative.
@@ -4320,7 +4352,7 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
 
     const form_data = try FormData.initWithCharset(form, submitter_, charset, &self.js.execution);
     form_data.acquireRef();
-    defer form_data.releaseRef(self.page);
+    defer form_data.releaseRef(self.page_group);
 
     // Per HTML spec form-submission algorithm, when the submitter is a submit
     // button, its formaction/formmethod/formenctype attributes override the
@@ -4943,4 +4975,66 @@ test "Frame: iframeAddedCallback does not create a frame when termination is pen
     try frame.iframeAddedCallback(iframe);
     try testing.expectEqual(contexts_before, env.contexts.items.len);
     try testing.expectEqual(false, iframe._executed);
+}
+
+fn testRangesAndNodeIteratorsCollected(discard_script: []const u8) !void {
+    const page = try testing.pageTest("hi.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    {
+        var ls: JS.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        try ls.local.eval(discard_script, null);
+    }
+
+    // The discarded frame keeps its context, and its document can still be
+    // mutated through it, which walks these lists. A closed popup's Page is
+    // parked in the group once the session processes the close.
+    const discarded = blk: {
+        if (frame.page.closed_frames.items.len > 0) {
+            break :blk frame.page.closed_frames.items[0];
+        }
+        _ = try frame._session.processQueuedNavigation();
+        break :blk &frame.page_group.closed_pages.items[0].frame;
+    };
+    try testing.expect(discarded._live_ranges.first != null);
+    try testing.expect(discarded._live_node_iterators.first != null);
+
+    // Not env.memoryPressureNotification: it skips small heaps.
+    const isolate = testing.test_session.browser.env.isolate;
+    for (0..3) |_| {
+        isolate.memoryPressureNotification(.critical);
+    }
+
+    try testing.expectEqual(null, discarded._live_ranges.first);
+    try testing.expectEqual(null, discarded._live_node_iterators.first);
+}
+
+test "Frame: ranges and node iterators collected after their iframe was removed" {
+    try testRangesAndNodeIteratorsCollected(
+        \\const iframe = document.createElement('iframe');
+        \\document.body.appendChild(iframe);
+        \\iframe.contentWindow.eval(`
+        \\  for (let i = 0; i < 20; i++) {
+        \\    document.createRange();
+        \\    document.createNodeIterator(document);
+        \\  }
+        \\`);
+        \\iframe.remove();
+    );
+}
+
+test "Frame: ranges and node iterators collected after their popup was closed" {
+    try testRangesAndNodeIteratorsCollected(
+        \\const popup = window.open();
+        \\popup.eval(`
+        \\  for (let i = 0; i < 20; i++) {
+        \\    document.createRange();
+        \\    document.createNodeIterator(document);
+        \\  }
+        \\`);
+        \\popup.close();
+    );
 }

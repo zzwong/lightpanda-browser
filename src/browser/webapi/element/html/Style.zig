@@ -25,8 +25,12 @@ const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
-const HtmlElement = @import("../Html.zig");
+const CSSStyleSheet = @import("../../css/CSSStyleSheet.zig");
+const StyleSheetList = @import("../../css/StyleSheetList.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
+
+const HtmlElement = @import("../Html.zig");
+
 const String = lp.String;
 
 const Style = @This();
@@ -49,8 +53,6 @@ pub fn asNode(self: *Style) *Node {
 }
 
 // Attribute-backed properties
-
-const CSSStyleSheet = @import("../../css/CSSStyleSheet.zig");
 fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
     // Per spec, sheet is null for disconnected elements or non-CSS types.
     // Valid types: absent (defaults to "text/css"), empty string, or
@@ -61,7 +63,12 @@ fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
     }
     const t = self.getType();
     if (t.len != 0 and !std.ascii.eqlIgnoreCase(t, "text/css")) {
-        self._sheet = null;
+        // its sheet leaves the list, and the cascade
+        if (self._sheet) |sheet| {
+            self._sheet = null;
+            (try StyleSheetList.forNode(self.asNode(), frame)).?.remove(sheet);
+            sheet.rulesModified(frame);
+        }
         return null;
     }
 
@@ -71,8 +78,8 @@ fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
     const sheet = try CSSStyleSheet.initWithOwner(self.asElement(), frame);
     self._sheet = sheet;
 
-    const owner = self.asNode().ownerDocument(frame) orelse frame.document;
-    const sheets = try owner.getStyleSheets(frame);
+    // connected, so in a document or a shadow tree
+    const sheets = (try StyleSheetList.forNode(self.asNode(), frame)).?;
     try sheets.add(sheet, frame);
 
     return sheet;
@@ -154,16 +161,34 @@ pub const JsApi = struct {
 
 pub const Build = struct {
     pub fn attributeChange(element: *Element, name: String, _: String, frame: *Frame) !void {
+        const style = element.as(Style);
+        if (name.eql(comptime .wrap("type"))) {
+            // A type that isn't CSS drops the sheet, CSS again brings one back
+            const had_sheet = style._sheet != null;
+            const sheet = try style.getSheet(frame);
+            if (had_sheet == false and sheet != null) {
+                sheet.?.rulesModified(frame);
+            }
+            return;
+        }
         if (!name.eql(comptime .wrap("media"))) {
             return;
         }
-        if (element.as(Style)._sheet) |sheet| {
+        if (style._sheet) |sheet| {
             sheet.rulesModified(frame);
         }
     }
 
     pub fn attributeRemove(element: *Element, name: String, frame: *Frame) !void {
         return attributeChange(element, name, .wrap(""), frame);
+    }
+
+    // A moved <style> keeps its sheet. That sheet takes the style's new position.
+    pub fn connected(element: *Element, frame: *Frame) !void {
+        const sheet = element.as(Style)._sheet orelse return;
+        const sheets = try StyleSheetList.forNode(element.asNode(), frame) orelse return;
+        try sheets.reposition(sheet, frame);
+        sheet.rulesModified(frame);
     }
 };
 

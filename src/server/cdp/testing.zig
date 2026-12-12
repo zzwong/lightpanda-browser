@@ -86,8 +86,7 @@ pub const TestContext = struct {
         var c = self.cdp();
         c.disposeBrowserContext();
 
-        _ = try c.createBrowserContext();
-        const bc = c.browser_context.?;
+        const bc = try c.createBrowserContext();
 
         if (opts.id) |id| {
             bc.id = id;
@@ -104,12 +103,12 @@ pub const TestContext = struct {
         }
 
         if (opts.session_id) |sid| {
-            _ = try target.attachPrimarySession(sid);
+            _ = try target.attachPrimarySession(sid, &bc.cdp.link);
         }
 
         if (opts.url) |url| {
             if (target.session_id == null) {
-                _ = try target.attachPrimarySession("SID-X");
+                _ = try target.attachPrimarySession("SID-X", &bc.cdp.link);
             }
             if (target.target_id == null) {
                 target.target_id = "TID-000000000Z".*;
@@ -150,7 +149,7 @@ pub const TestContext = struct {
         const input = try json_input.parseLeaky(CDP.InputMessage, arena.allocator(), &raw, .{
             .ignore_unknown_fields = true,
         });
-        self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input } });
+        self.inbox.push(arena, .{ .cdp = .{ .raw = raw, .input = input, .link = &self.cdp_.link } });
     }
 
     pub fn expectSentCount(self: *TestContext, expected: usize) !void {
@@ -267,7 +266,7 @@ pub const TestContext = struct {
 
     /// Advances the page so asynchronous events get a chance to be sent.
     fn tick(self: *TestContext) !void {
-        if (self.cdp_.browser_context) |bc| {
+        if (self.cdp_.defaultContext()) |bc| {
             if (bc.session.hasPage()) {
                 var runner = bc.session.runner(.{});
                 switch (try runner.tickForFrame((try firstTarget(bc)).frame_id.?, 20, .{ .until = .done })) {

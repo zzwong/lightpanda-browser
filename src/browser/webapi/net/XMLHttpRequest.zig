@@ -25,7 +25,7 @@ const HttpClient = @import("../../../network/HttpClient.zig");
 const URL = @import("../../URL.zig");
 const js = @import("../../js/js.zig");
 const Mime = @import("../../Mime.zig");
-const Page = @import("../../Page.zig");
+const PageGroup = @import("../../PageGroup.zig");
 const Frame = @import("../../Frame.zig");
 const html5ever = @import("../../parser/html5ever.zig");
 
@@ -139,10 +139,10 @@ pub fn init(exec: *const Execution) !*XMLHttpRequest {
     return self;
 }
 
-fn clearResponse(self: *XMLHttpRequest, page: *Page) void {
+fn clearResponse(self: *XMLHttpRequest, group: *PageGroup) void {
     if (self._response) |res| {
         switch (res) {
-            .blob => |b| b.releaseRef(page),
+            .blob => |b| b.releaseRef(group),
             .json => |js_val| js_val.release(),
             else => {},
         }
@@ -150,19 +150,32 @@ fn clearResponse(self: *XMLHttpRequest, page: *Page) void {
     }
 }
 
-pub fn deinit(self: *XMLHttpRequest, page: *Page) void {
+// Sets the response to a network error: no status, headers or body.
+fn resetResponse(self: *XMLHttpRequest, group: *PageGroup) void {
+    self.clearResponse(group);
+    self._response_xml = null;
+    self.freeResponseData();
+    self._response_status = 0;
+    self._response_status_text = null;
+    self._response_url = "";
+    self._response_mime = null;
+    self._response_mime_raw = null;
+    self._response_headers.clearRetainingCapacity();
+}
+
+pub fn deinit(self: *XMLHttpRequest, group: *PageGroup) void {
     if (self._http_transfer) |resp| {
         resp.cancel();
         self._http_transfer = null;
     }
 
-    self.clearResponse(page);
+    self.clearResponse(group);
     self.freeResponseData();
 
     if (self._upload) |upload| {
-        page.removeTarget(upload.asEventTarget());
+        group.removeTarget(upload.asEventTarget());
     }
-    page.removeTarget(self.asEventTarget());
+    group.removeTarget(self.asEventTarget());
     self._arena.release();
 }
 
@@ -175,7 +188,7 @@ fn releaseSelfRef(self: *XMLHttpRequest) void {
         self._arena.report();
         self.reportResponseData();
     }
-    self.releaseRef(self._exec.page());
+    self.releaseRef(self._exec.pageGroup());
 }
 
 // Like _arena.report(), for the body we hold outside the arena.
@@ -202,8 +215,8 @@ fn freeResponseData(self: *XMLHttpRequest) void {
     }
 }
 
-pub fn releaseRef(self: *XMLHttpRequest, page: *Page) void {
-    self._rc.release(self, page);
+pub fn releaseRef(self: *XMLHttpRequest, group: *PageGroup) void {
+    self._rc.release(self, group);
 }
 
 pub fn acquireRef(self: *XMLHttpRequest) void {
@@ -247,15 +260,7 @@ pub fn open(self: *XMLHttpRequest, method_: []const u8, url: [:0]const u8, async
 
     // Reset internal state. _override_mime intentionally survives open()
     // per https://xhr.spec.whatwg.org/#the-overridemimetype()-method.
-    self.clearResponse(exec.page);
-    self._response_xml = null;
-    self.freeResponseData();
-    self._response_status = 0;
-    self._response_status_text = null;
-    self._response_url = "";
-    self._response_mime = null;
-    self._response_mime_raw = null;
-    self._response_headers.clearRetainingCapacity();
+    self.resetResponse(exec.page.group);
     self._request_body = null;
     self._async = async_ orelse true;
 
@@ -449,13 +454,7 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
 
     for (resp.headers) |hdr| {
         if (std.mem.eql(u8, hdr.name, "content-type")) {
-            self.applyContentType(hdr.value) catch |e| {
-                log.info(.http, "invalid content type", .{
-                    .content_Type = hdr.value,
-                    .err = e,
-                    .url = self._url,
-                });
-            };
+            try self.applyContentType(hdr.value);
             break;
         }
     }
@@ -489,7 +488,7 @@ fn getUpload(self: *XMLHttpRequest) !*XMLHttpRequestUpload {
     if (self._upload) |upload| {
         return upload;
     }
-    const upload = try self._exec.page().factory.xhrEventTarget(
+    const upload = try self._exec.pageGroup().factory.xhrEventTarget(
         self._arena.allocator(),
         XMLHttpRequestUpload{ ._proto = undefined, ._xhr = self },
     );
@@ -628,8 +627,8 @@ fn getResponseText(self: *XMLHttpRequest, exec: *const Execution) ![]const u8 {
 }
 
 // https://xhr.spec.whatwg.org/#document-response: the body is decoded with
-// the final charset, else the encoding an HTML <meta> or the XML declaration
-// names, else UTF-8. A BOM wins over all of them.
+// the final charset, else the encoding an HTML <meta> in the first 1024 bytes
+// or the XML declaration names, else UTF-8. A BOM wins over all of them.
 //
 // Two choices differ from the spec, and match what a navigation does (see
 // Frame.frameDone):
@@ -641,7 +640,7 @@ fn documentText(self: *const XMLHttpRequest, exec: *const Execution, xml: bool) 
     const data = self._response_data.items();
     const final_encoding = self.finalEncoding();
     var encoding = final_encoding orelse
-        html5ever.EncodingInfo.forLabel(if (xml) Mime.xmlDeclarationEncoding(data) else Mime.prescanCharset(data)) orelse
+        html5ever.EncodingInfo.forLabel(if (xml) Mime.xmlDeclarationEncoding(data) else Mime.scanMetaCharset(data[0..@min(data.len, 1024)])) orelse
         html5ever.EncodingInfo.utf8();
     if (final_encoding == null and !xml and encoding.isUtf16()) {
         // A <meta> naming UTF-16 means UTF-8.
@@ -796,8 +795,19 @@ fn getResponseXML(self: *XMLHttpRequest, exec: *const Execution) !?*Node.Documen
 }
 
 fn applyContentType(self: *XMLHttpRequest, content_type: []const u8) !void {
-    self._response_mime = try Mime.parse(content_type);
-    self._response_mime_raw = try self._arena.dupe(u8, std.mem.trim(u8, content_type, &std.ascii.whitespace));
+    // Like Chrome, the MIME type comes from the first of comma-joined values.
+    const value = std.mem.trim(u8, Mime.firstValue(content_type), &std.ascii.whitespace);
+    // An invalid one leaves the response MIME type unset, so it falls back to
+    // text/xml; it does not fail the request.
+    self._response_mime = Mime.parse(value) catch |err| {
+        log.info(.http, "invalid content type", .{
+            .content_type = content_type,
+            .err = err,
+            .url = self._url,
+        });
+        return;
+    };
+    self._response_mime_raw = try self._arena.dupe(u8, value);
 }
 
 fn applyResponseHeaders(self: *XMLHttpRequest, headers: []const http.Header, cross_origin: bool, allow_wildcard: bool) !void {
@@ -870,14 +880,7 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     }
 
     if (transfer.contentType()) |ct| {
-        self.applyContentType(ct) catch |e| {
-            log.info(.http, "invalid content type", .{
-                .content_Type = ct,
-                .err = e,
-                .url = self._url,
-            });
-            return .abort;
-        };
+        try self.applyContentType(ct);
     }
 
     try self.applyResponseHeaders(transfer.responseHeaders(), transfer._cors_cross_origin, !transfer.req.credentialsAllowed());
@@ -890,7 +893,14 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
     self._response_url = try self._arena.dupeSentinel(u8, transfer.req.url, 0);
 
     try self.stateChanged(.headers_received, exec);
+    if (transfer.isAborted()) {
+        // A readystatechange handler called abort() or open().
+        return .proceed;
+    }
     try self._proto.dispatch(.load_start, .{ .loaded = 0, .total = transfer.getContentLength() orelse 0 }, exec);
+    if (transfer.isAborted()) {
+        return .proceed;
+    }
     try self.stateChanged(.loading, exec);
 
     return .proceed;
@@ -936,6 +946,11 @@ fn httpDoneCallback(transfer: *Transfer) !void {
     self._http_transfer = null;
 
     try self.stateChanged(.done, exec);
+    if (self._ready_state != .done) {
+        // A readystatechange handler called abort() or open().
+        self.releaseSelfRef();
+        return;
+    }
 
     const loaded = self._response_data.len();
     try self._proto.dispatch(.load, .{
@@ -953,7 +968,9 @@ fn httpDoneCallback(transfer: *Transfer) !void {
 fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
     const self: *XMLHttpRequest = @ptrCast(@alignCast(ctx));
     if (self._response_status == 0) {
-        self._exec.page().status.noteError(.xhr, err);
+        if (self._exec.page()) |page| {
+            page.status.noteError(.xhr, err);
+        }
     }
     // handleError can execute JS, which could .send() again: clear this now.
     self._http_transfer = null;
@@ -969,11 +986,27 @@ fn httpShutdownCallback(ctx: *anyopaque) void {
     self.releaseSelfRef();
 }
 
+// https://xhr.spec.whatwg.org/#the-abort()-method
 pub fn abort(self: *XMLHttpRequest) void {
-    self.handleError(error.TransferCanceled);
-    if (self._http_transfer) |resp| {
+    const in_flight = switch (self._ready_state) {
+        .opened => self._send_flag,
+        .headers_received, .loading => true,
+        .unsent, .done => false,
+    };
+    // With the send flag unset, the transfer's error callback leaves the
+    // events to us.
+    self._send_flag = false;
+    if (self._http_transfer) |transfer| {
         self._http_transfer = null;
-        resp.cancel();
+        transfer.cancel();
+    }
+    if (in_flight) {
+        self.handleError(error.TransferCanceled);
+    }
+    if (self._ready_state == .done) {
+        // Without a readystatechange event.
+        self._ready_state = .unsent;
+        self.resetResponse(self._exec.pageGroup());
     }
 }
 
@@ -989,11 +1022,13 @@ fn _handleError(self: *XMLHttpRequest, err: anyerror) !void {
     const is_abort = err == error.TransferCanceled;
     const is_timeout = err == error.OperationTimedout;
 
-    const new_state: ReadyState = if (is_abort) .unsent else .done;
+    // https://xhr.spec.whatwg.org/#request-error-steps
+    self._send_flag = false;
+    self.resetResponse(self._exec.pageGroup());
     // No events once the request's realm is gone.
-    const live = if (new_state != self._ready_state) self._exec.get() else null;
+    const live = if (self._ready_state != .done) self._exec.get() else null;
     if (live) |exec| {
-        try self.stateChanged(new_state, exec);
+        try self.stateChanged(.done, exec);
         // https://xhr.spec.whatwg.org/#request-error-steps: an unfinished
         // upload gets the error first.
         if (self._upload_pending) {

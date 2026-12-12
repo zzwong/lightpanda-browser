@@ -87,7 +87,7 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
         eventsEnabled: ?bool = null,
     })) orelse return error.InvalidParams;
 
-    try validBrowserContext(cmd, params.browserContextId);
+    const context = try cmd.contextForId(params.browserContextId);
 
     const events_enabled = params.eventsEnabled orelse false;
 
@@ -116,7 +116,7 @@ fn setDownloadBehavior(cmd: *CDP.Command) !void {
     // yet (it lives on the Session), so treat it as a success no-op rather than
     // erroring, which would abort the driver's whole connection. The config is
     // applied once a context exists (drivers re-send it per context).
-    const bc = cmd.browser_context orelse {
+    const bc = context orelse {
         return cmd.sendResult(null, .{});
     };
     const session = bc.session;
@@ -201,12 +201,12 @@ fn grantPermissions(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.grantPermissions", .{ .param = "origin", .value = v });
     }
-    try validBrowserContext(cmd, params.browserContextId);
+    const context = try cmd.contextForId(params.browserContextId);
 
     for (params.permissions) |name| {
         // The rest are named like their web permission (geolocation, notifications)
         for (web_permissions.get(name) orelse &.{name}) |web_name| {
-            try permissionOverrides(cmd).set(cmd.cdp.allocator, web_name, .granted);
+            try permissionOverrides(cmd, context).set(cmd.cdp.allocator, web_name, .granted);
         }
     }
 
@@ -234,34 +234,28 @@ fn setPermission(cmd: *CDP.Command) !void {
     if (params.origin) |v| {
         log.debug(.not_implemented, "Browser.setPermission", .{ .param = "origin", .value = v });
     }
-    try validBrowserContext(cmd, params.browserContextId);
+    const context = try cmd.contextForId(params.browserContextId);
 
     const state = std.meta.stringToEnum(PermissionState, params.setting) orelse {
         return error.InvalidPermissionSetting;
     };
-    try permissionOverrides(cmd).set(cmd.cdp.allocator, params.permission.name, state);
+    try permissionOverrides(cmd, context).set(cmd.cdp.allocator, params.permission.name, state);
     return cmd.sendResult(null, .{});
 }
 
 // Clear all granted permissions; navigator.permissions.query() falls back to
 // the default "prompt".
 fn resetPermissions(cmd: *CDP.Command) !void {
-    if (try cmd.params(struct { browserContextId: ?[]const u8 = null })) |params| {
-        try validBrowserContext(cmd, params.browserContextId);
-    }
-    permissionOverrides(cmd).clear(cmd.cdp.allocator);
+    const Params = struct { browserContextId: ?[]const u8 = null };
+    const params = (try cmd.params(Params)) orelse Params{};
+    const context = try cmd.contextForId(params.browserContextId);
+    permissionOverrides(cmd, context).clear(cmd.cdp.allocator);
     return cmd.sendResult(null, .{});
 }
 
-fn permissionOverrides(cmd: *CDP.Command) *PermissionOverrides {
-    if (cmd.browser_context) |bc| return &bc.session.permissions;
+fn permissionOverrides(cmd: *CDP.Command, context: ?*CDP.BrowserContext) *PermissionOverrides {
+    if (context) |bc| return &bc.session.permissions;
     return &cmd.cdp.pending_permissions;
-}
-
-fn validBrowserContext(cmd: *const CDP.Command, context_id: ?[]const u8) !void {
-    const browser_context_id = context_id orelse return;
-    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    if (std.mem.eql(u8, browser_context_id, bc.id) == false) return error.UnknownBrowserContextId;
 }
 
 const testing = @import("../testing.zig");
@@ -410,7 +404,7 @@ test "cdp.browser: disposing a context clears its permission overrides" {
 
     try ctx.processMessage(.{ .id = 4, .method = "Target.disposeBrowserContext", .params = .{ .browserContextId = "BID-PERM-OLD" } });
     try ctx.expectSentResult(null, .{ .id = 4 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
     const fresh = try ctx.loadBrowserContext(.{ .id = "BID-PERM-NEW" });
     try testing.expectEqual(@as(usize, 0), fresh.session.permissions.count());
 }
@@ -561,13 +555,13 @@ test "cdp.browser: permission setup works before the first target" {
                 .params = .{ .permissions = &[_][]const u8{"geolocation"}, .permission = .{ .name = "geolocation" }, .setting = "denied" },
             });
             try ctx.expectSentResult(null, .{ .id = 1 });
-            try testing.expectEqual(null, ctx.cdp().browser_context);
+            try testing.expectEqual(null, ctx.cdp().defaultContext());
             if (explicit_context) {
                 try ctx.processMessage(.{ .id = 2, .method = "Target.createBrowserContext" });
-                try ctx.expectSentResult(.{ .browserContextId = ctx.cdp().browser_context.?.id }, .{ .id = 2 });
+                try ctx.expectSentResult(.{ .browserContextId = ctx.cdp().defaultContext().?.id }, .{ .id = 2 });
             }
             try ctx.processMessage(.{ .id = 3, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-            const bc = ctx.cdp().browser_context.?;
+            const bc = ctx.cdp().defaultContext().?;
             const expected: PermissionState = switch (index) {
                 0 => .granted,
                 1 => .denied,
@@ -599,10 +593,10 @@ test "cdp.browser: resetting staged permissions leaves context creation availabl
     try testing.expectEqual(.granted, ctx.cdp().pending_permissions.get("geolocation").?);
     try ctx.processMessage(.{ .id = 2, .method = "Browser.resetPermissions" });
     try ctx.expectSentResult(null, .{ .id = 2 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
     try testing.expectEqual(0, ctx.cdp().pending_permissions.count());
     try ctx.processMessage(.{ .id = 3, .method = "Target.createBrowserContext" });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try ctx.expectSentResult(.{ .browserContextId = bc.id }, .{ .id = 3 });
     try testing.expectEqual(0, bc.session.permissions.count());
 }
@@ -613,10 +607,10 @@ test "cdp.browser: resetting absent permissions leaves context creation availabl
 
     try ctx.processMessage(.{ .id = 1, .method = "Browser.resetPermissions" });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try testing.expectEqual(null, ctx.cdp().browser_context);
+    try testing.expectEqual(null, ctx.cdp().defaultContext());
 
     try ctx.processMessage(.{ .id = 2, .method = "Target.createBrowserContext" });
-    const bc = ctx.cdp().browser_context orelse return error.MissingBrowserContext;
+    const bc = ctx.cdp().defaultContext() orelse return error.MissingBrowserContext;
     try ctx.expectSentResult(.{ .browserContextId = bc.id }, .{ .id = 2 });
     try testing.expectEqual(@as(usize, 0), bc.session.permissions.count());
 }
@@ -637,7 +631,7 @@ test "cdp.browser: unknown permission context does not create a context" {
             .params = .{ .permissions = &[_][]const u8{"geolocation"}, .permission = .{ .name = "geolocation" }, .setting = "denied", .browserContextId = "BID-MISSING" },
         });
         try ctx.expectSentError(-31998, "BrowserContextNotLoaded", .{ .id = 2 });
-        try testing.expectEqual(null, ctx.cdp().browser_context);
+        try testing.expectEqual(null, ctx.cdp().defaultContext());
         try testing.expectEqual(.granted, ctx.cdp().pending_permissions.get("geolocation").?);
     }
 }

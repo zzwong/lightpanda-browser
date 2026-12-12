@@ -20,7 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../../js/js.zig");
-const Page = @import("../../../Page.zig");
+const PageGroup = @import("../../../PageGroup.zig");
 
 const idb = @import("idb.zig");
 const Key = @import("Key.zig");
@@ -78,8 +78,8 @@ pub fn acquireRef(self: *IDBObjectStore) void {
     self._txn.acquireRef();
 }
 
-pub fn releaseRef(self: *IDBObjectStore, page: *Page) void {
-    self._txn.releaseRef(page);
+pub fn releaseRef(self: *IDBObjectStore, group: *PageGroup) void {
+    self._txn.releaseRef(group);
 }
 
 pub fn add(self: *IDBObjectStore, value: js.Value, key: ?js.Value, exec: *Execution) !*IDBRequest {
@@ -320,7 +320,9 @@ pub const PreparedKey = union(enum) {
     explicit: struct { encoded: []const u8, bump: ?f64 },
 };
 
-fn write(self: *IDBObjectStore, value: js.Value, key_arg: ?js.Value, kind: WriteKind, exec: *Execution) !*IDBRequest {
+fn write(self: *IDBObjectStore, value: js.Value, key_or_undefined: ?js.Value, kind: WriteKind, exec: *Execution) !*IDBRequest {
+    const key_arg = if (key_or_undefined) |k| (if (k.isUndefined()) null else k) else null;
+
     try self.assertLive();
     const txn = self._txn;
     try txn.assertActive();

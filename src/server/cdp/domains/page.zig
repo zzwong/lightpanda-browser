@@ -38,6 +38,7 @@ const Allocator = std.mem.Allocator;
 pub fn processMessage(cmd: *CDP.Command) !void {
     const action = std.meta.stringToEnum(enum {
         enable,
+        disable,
         getFrameTree,
         getNavigationHistory,
         setLifecycleEventsEnabled,
@@ -60,7 +61,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }, cmd.input.action) orelse return error.UnknownMethod;
 
     switch (action) {
-        .enable => return cmd.sendResult(null, .{}),
+        .enable => return pageEnable(cmd, true),
+        .disable => return pageEnable(cmd, false),
         .getFrameTree => return getFrameTree(cmd),
         .getNavigationHistory => return getNavigationHistory(cmd),
         .setLifecycleEventsEnabled => return setLifecycleEventsEnabled(cmd),
@@ -81,6 +83,20 @@ pub fn processMessage(cmd: *CDP.Command) !void {
         // chooser ever opens: each of these already holds.
         .setBypassCSP, .bringToFront, .setInterceptFileChooserDialog => return cmd.sendResult(null, .{}),
     }
+}
+
+// Historically, we always treated this as enabled. With `--experimental-features
+// sharedbrowser`  that changes a little. The first page still gets this by
+// default. But guest sessions have to opt-in.
+fn pageEnable(cmd: *CDP.Command, enabled: bool) !void {
+    if (cmd.routing_session_id) |session_id| {
+        if (cmd.browser_context) |bc| {
+            if (bc.attached_sessions.get(session_id)) |attached| {
+                attached.page_enabled = enabled;
+            }
+        }
+    }
+    return cmd.sendResult(null, .{});
 }
 
 fn getFrameTree(cmd: *CDP.Command) !void {
@@ -373,6 +389,18 @@ fn navigate(cmd: *CDP.Command) !void {
         .referrer_policy = policy,
     };
 
+    // A URL that only changes the fragment of the current document is a
+    // same-document navigation: Chrome scrolls to the fragment instead of
+    // reloading, reports Page.navigatedWithinDocument and answers without a
+    // loaderId, which Puppeteer and Playwright read as "no new document".
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    if (std.mem.findScalar(u8, encoded_url, '#') != null and URL.eqlDocument(frame.url, encoded_url)) {
+        var fragment_opts = opts;
+        fragment_opts.cdp_id = null;
+        try frame.scheduleNavigation(encoded_url, fragment_opts, .{ .script = null });
+        return cmd.sendResult(.{ .frameId = &id.toFrameId(frame._frame_id) }, .{});
+    }
+
     if (canNavigateInPlace(target, frame)) {
         return frame.navigate(encoded_url, opts);
     }
@@ -571,7 +599,9 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
 pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNavigate) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) {
+        return;
+    }
 
     // Child-frame navigations must not invalidate node IDs owned by other
     // frames. A pending root keeps its old page addressable until frameRemove;
@@ -586,7 +616,6 @@ pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNaviga
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    var cdp = target.cdp;
     const reason_: ?[]const u8 = switch (event.opts.reason) {
         .anchor => "anchorClick",
         .script, .history, .navigation => "scriptInitiated",
@@ -600,33 +629,33 @@ pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNaviga
     };
     if (reason_) |reason| {
         if (event.opts.reason != .initialFrameNavigation) {
-            try cdp.sendEvent("Page.frameScheduledNavigation", .{
+            try sendPageEvent(target, "Page.frameScheduledNavigation", .{
                 .frameId = frame_id,
                 .delay = 0,
                 .reason = reason,
                 .url = event.url,
-            }, .{ .session_id = session_id });
+            });
         }
-        try cdp.sendEvent("Page.frameRequestedNavigation", .{
+        try sendPageEvent(target, "Page.frameRequestedNavigation", .{
             .frameId = frame_id,
             .reason = reason,
             .url = event.url,
             .disposition = "currentTab",
-        }, .{ .session_id = session_id });
+        });
     }
 
     // frameStartedNavigating event
-    try cdp.sendEvent("Page.frameStartedNavigating", .{
+    try sendPageEvent(target, "Page.frameStartedNavigating", .{
         .frameId = frame_id,
         .url = event.url,
         .loaderId = loader_id,
         .navigationType = "differentDocument",
-    }, .{ .session_id = session_id });
+    });
 
     // frameStartedLoading event
-    try cdp.sendEvent("Page.frameStartedLoading", .{
+    try sendPageEvent(target, "Page.frameStartedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameRemove(target: *CDP.Target) void {
@@ -690,7 +719,7 @@ pub fn frameNavigateFailed(target: *CDP.Target, event: *const Notification.Frame
             .errorText = network.errorText(event.err),
         },
         .sessionId = session_id,
-    }, .{});
+    }, .{ .session_id = session_id });
 }
 
 // Fired from Frame.deinit while the frame's JS is still alive.
@@ -706,10 +735,10 @@ pub fn frameChildFrameCreated(target: *CDP.Target, event: *const Notification.Fr
     const cdp = target.cdp;
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent("Page.frameAttached", .{
+    try sendPageEvent(target, "Page.frameAttached", .{
         .frameId = frame_id,
         .parentFrameId = &id.toFrameId(event.parent_id),
-    }, .{ .session_id = session_id });
+    });
 
     if (target.page_life_cycle_events) {
         try cdp.sendEvent("Page.lifecycleEvent", LifecycleEvent{
@@ -722,11 +751,13 @@ pub fn frameChildFrameCreated(target: *CDP.Target, event: *const Notification.Fr
 }
 
 pub fn frameChildFrameDetached(target: *CDP.Target, event: *const Notification.FrameChildFrameDetached) !void {
-    const session_id = target.session_id orelse return;
-    try target.cdp.sendEvent("Page.frameDetached", .{
+    if (target.session_id == null) {
+        return;
+    }
+    try sendPageEvent(target, "Page.frameDetached", .{
         .frameId = &id.toFrameId(event.frame_id),
         .reason = "remove",
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notification.FrameNavigated) !void {
@@ -752,7 +783,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
                 .loaderId = loader_id,
             },
             .sessionId = session_id,
-        }, .{});
+        }, .{ .session_id = session_id });
     }
 
     if (target.page_life_cycle_events) {
@@ -777,9 +808,9 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     };
 
     if (reason_ != null) {
-        try cdp.sendEvent("Page.frameClearedScheduledNavigation", .{
+        try sendPageEvent(target, "Page.frameClearedScheduledNavigation", .{
             .frameId = frame_id,
-        }, .{ .session_id = session_id });
+        });
     }
 
     const root_frame = target.mainFrame() orelse return error.FrameNotLoaded;
@@ -795,7 +826,7 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     // context, causing Puppeteer's frame.evaluate()/frame.content() to hang
     // forever.
     if (is_root_frame) {
-        try cdp.sendEvent("Runtime.executionContextsCleared", null, .{ .session_id = session_id });
+        target.emit(.runtime, "Runtime.executionContextsCleared", null);
     }
 
     // Look up the actual navigated frame. For main frame navigations this is
@@ -806,10 +837,10 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
     const frame = target.session.findFrameByFrameId(event.frame_id) orelse return error.FrameNotFound;
 
     // frameNavigated event
-    try cdp.sendEvent("Page.frameNavigated", .{
+    try sendPageEvent(target, "Page.frameNavigated", .{
         .type = "Navigation",
         .frame = FrameWriter{ .target = target, .frame = frame },
-    }, .{ .session_id = session_id });
+    });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
     {
@@ -898,7 +929,9 @@ pub fn frameNavigated(arena: Allocator, target: *CDP.Target, event: *const Notif
 }
 
 pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notification.FrameNavigatedWithinDocument) !void {
-    const session_id = target.session_id orelse return;
+    if (target.session_id == null) {
+        return;
+    }
     const frame_id = &id.toFrameId(event.frame_id);
 
     // Same-document navigation (pushState / replaceState / fragment). The
@@ -906,11 +939,11 @@ pub fn frameNavigatedWithinDocument(target: *CDP.Target, event: *const Notificat
     // frameNavigated — we deliberately do NOT send Runtime.executionContextsCleared
     // or DOM.documentUpdated; doing so would invalidate the client's live
     // execution context ids and break Puppeteer's frame.evaluate().
-    try target.cdp.sendEvent("Page.navigatedWithinDocument", .{
+    try sendPageEvent(target, "Page.navigatedWithinDocument", .{
         .frameId = frame_id,
         .url = event.url,
         .navigationType = @tagName(event.navigation_type),
-    }, .{ .session_id = session_id });
+    });
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 }
 
@@ -919,11 +952,7 @@ pub fn frameDOMContentLoaded(target: *CDP.Target, event: *const Notification.Fra
     const timestamp = event.timestamp;
     var cdp = target.cdp;
 
-    try cdp.sendEvent(
-        "Page.domContentEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
+    try sendPageEvent(target, "Page.domContentEventFired", .{ .timestamp = timestamp });
 
     if (target.page_life_cycle_events) {
         const frame_id = &id.toFrameId(event.frame_id);
@@ -944,11 +973,7 @@ pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) 
 
     const frame_id = &id.toFrameId(event.frame_id);
 
-    try cdp.sendEvent(
-        "Page.loadEventFired",
-        .{ .timestamp = timestamp },
-        .{ .session_id = session_id },
-    );
+    try sendPageEvent(target, "Page.loadEventFired", .{ .timestamp = timestamp });
     // The title is usually known by now, not at navigation.
     try target_domain.sendTargetInfoChanged(target, event.frame_id);
 
@@ -962,9 +987,9 @@ pub fn frameLoaded(target: *CDP.Target, event: *const Notification.FrameLoaded) 
         }, .{ .session_id = session_id });
     }
 
-    return cdp.sendEvent("Page.frameStoppedLoading", .{
+    return sendPageEvent(target, "Page.frameStoppedLoading", .{
         .frameId = frame_id,
-    }, .{ .session_id = session_id });
+    });
 }
 
 pub fn frameNetworkIdle(target: *CDP.Target, event: *const Notification.FrameNetworkIdle) !void {
@@ -1021,16 +1046,46 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
         target.pending_dialog_response = null;
     }
 
-    const session_id = target.session_id orelse return;
-    var cdp = target.cdp;
+    if (target.session_id == null) {
+        return;
+    }
 
-    try cdp.sendEvent("Page.javascriptDialogOpening", .{
+    try sendPageEvent(target, "Page.javascriptDialogOpening", .{
         .url = event.url,
         .message = event.message,
         .type = event.dialog_type,
         .hasBrowserHandler = false,
         .defaultPrompt = "",
-    }, .{ .session_id = session_id });
+    });
+}
+
+// Sends a page event to the primary session and to any guest that has called
+// Page.enable.
+fn sendPageEvent(target: *CDP.Target, method: []const u8, params: anytype) !void {
+    const cdp = target.cdp;
+    const primary = target.session_id;
+    if (primary) |session_id| {
+        try cdp.sendEvent(method, params, .{ .session_id = session_id });
+    }
+    const sessions = target.bc.attached_sessions.values();
+    if (sessions.len <= 1) {
+        return;
+    }
+    for (sessions) |attached| {
+        if (attached.target != target or attached.page_enabled == false) {
+            continue;
+        }
+        if (primary) |session_id| {
+            // target.session_id is the primary's own id slice
+            if (session_id.ptr == attached.id.ptr) {
+                continue;
+            }
+        }
+
+        cdp.sendEvent(method, params, .{ .session_id = attached.id }) catch |err| {
+            log.debug(.cdp, "page event", .{ .err = err, .method = method, .session_id = attached.id });
+        };
+    }
 }
 
 const FrameWriter = struct {
@@ -1236,27 +1291,36 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
     const width = viewport.width;
     const height = viewport.height;
 
+    const frame: ?*Frame = blk: {
+        const target = cmd.target() catch break :blk null;
+        break :blk target.mainFrame();
+    };
+
     // Full-page height as the screenshot lays it out, so a fullPage
     // screenshot (getLayoutMetrics → captureScreenshot) is consistent.
     const content_height: u32 = blk: {
-        const target = cmd.target() catch break :blk height;
-        const frame = target.mainFrame() orelse break :blk height;
-        const h = lp.screenshot.contentHeight(cmd.arena, frame.window._document.asNode(), width, .layout, frame) catch break :blk height;
+        const f = frame orelse break :blk height;
+        const h = lp.screenshot.contentHeight(cmd.arena, f.window._document.asNode(), width, .layout, f) catch break :blk height;
         break :blk @max(height, h);
     };
 
+    // Where the viewport sits in the document. Drivers add it to a node's
+    // viewport quads to get the document point DOM.getNodeForLocation takes.
+    const page_x: u32 = if (frame) |f| f.window.getScrollX() else 0;
+    const page_y: u32 = if (frame) |f| f.window.getScrollY() else 0;
+
     return cmd.sendResult(.{
         .layoutViewport = .{
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
         },
         .visualViewport = .{
             .offsetX = 0,
             .offsetY = 0,
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
             .scale = 1,
@@ -1269,16 +1333,16 @@ fn getLayoutMetrics(cmd: *CDP.Command) !void {
             .height = content_height,
         },
         .cssLayoutViewport = .{
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
         },
         .cssVisualViewport = .{
             .offsetX = 0,
             .offsetY = 0,
-            .pageX = 0,
-            .pageY = 0,
+            .pageX = page_x,
+            .pageY = page_y,
             .clientWidth = width,
             .clientHeight = height,
             .scale = 1,
@@ -1301,7 +1365,7 @@ test "cdp.page: close detaches the target like Target.closeTarget" {
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const target_id = target.target_id.?;
     const session_id = try testing.arena_allocator.dupe(u8, target.session_id.?);
@@ -1770,7 +1834,7 @@ test "cdp.page: setLifecycleEventsEnabled reports the initial about:blank as loa
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const session_id = target.session_id.?;
 
@@ -1786,7 +1850,7 @@ test "cdp.page: lifecycle settled follows load once the page's tracked work is d
 
     try ctx.processMessage(.{ .id = 1, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 2, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const session_id = (try testing.firstTarget(bc)).session_id.?;
     try ctx.processMessage(.{ .id = 3, .method = "Page.setLifecycleEventsEnabled", .sessionId = session_id, .params = .{ .enabled = true } });
 
@@ -1839,7 +1903,7 @@ test "cdp.frame: isolated world survives the in-place first navigation" {
 
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const session_id = target.session_id.?;
     const root = target.mainFrame() orelse unreachable;
@@ -1883,7 +1947,7 @@ test "cdp.frame: isolated world follows the in-place first navigation's origin" 
 
     try ctx.processMessage(.{ .id = 40, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 41, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     const session_id = target.session_id.?;
     const root = target.mainFrame() orelse unreachable;
@@ -2395,6 +2459,42 @@ test "cdp.frame: getLayoutMetrics" {
     }, .{ .id = 12 });
 }
 
+test "cdp.frame: getLayoutMetrics reports the scroll" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "cdp/dom_location.html" });
+    const target = try testing.firstTarget(bc);
+    const frame = target.mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun("window.scrollTo(0, document.getElementById('b').offsetTop - 50)", null);
+    }
+    const scroll_y = frame.window.getScrollY();
+    try testing.expect(scroll_y > 0);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.getLayoutMetrics" });
+    try ctx.expectSentResult(.{
+        .layoutViewport = .{ .pageX = 0, .pageY = scroll_y },
+        .visualViewport = .{ .offsetX = 0, .offsetY = 0, .pageX = 0, .pageY = scroll_y },
+        .cssLayoutViewport = .{ .pageX = 0, .pageY = scroll_y },
+        .cssVisualViewport = .{ .offsetX = 0, .offsetY = 0, .pageX = 0, .pageY = scroll_y },
+    }, .{ .id = 1 });
+
+    // What agent-browser checks before a click: the center of the node's
+    // viewport quad plus pageY is the document point DOM.getNodeForLocation
+    // takes, and it must give back the node itself.
+    const b = frame.document.getElementById("b").?;
+    const node = try target.node_registry.register(b.asNode());
+    const rect = b.boundingClientRectValues(frame);
+    const x: i32 = @intFromFloat(rect.x + rect.width / 2);
+    const y: i32 = @intFromFloat(rect.y + rect.height / 2 + @as(f64, @floatFromInt(scroll_y)));
+    try ctx.processMessage(.{ .id = 2, .method = "DOM.getNodeForLocation", .params = .{ .x = x, .y = y } });
+    try ctx.expectSentResult(.{ .backendNodeId = node.id }, .{ .id = 2 });
+}
+
 test "cdp.frame: reload" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -2638,10 +2738,9 @@ test "cdp.frame: reload replays POST navigation" {
     // Manually wire up the browser context: loadBrowserContext only does GET
     // navigations, but we need the first navigation to be POST.
     const cdp_inst = ctx.cdp();
-    _ = try cdp_inst.createBrowserContext();
-    var bc = cdp_inst.browser_context.?;
+    const bc = try cdp_inst.createBrowserContext();
     bc.id = "BID-A6";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-X");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-X", &bc.cdp.link);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A6-0000000".*;
 
@@ -2691,10 +2790,9 @@ test "cdp.frame: reload after POST→redirect drops the POST" {
     defer ctx.deinit();
 
     const cdp_inst = ctx.cdp();
-    _ = try cdp_inst.createBrowserContext();
-    var bc = cdp_inst.browser_context.?;
+    const bc = try cdp_inst.createBrowserContext();
     bc.id = "BID-A6R";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-XR");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-XR", &bc.cdp.link);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A6R-000000".*;
 
@@ -2965,7 +3063,7 @@ test "cdp.frame: first navigation replaces the bootstrap about:blank global" {
     // A fresh, attached target sitting on its bootstrap about:blank document.
     try ctx.processMessage(.{ .id = 69, .method = "Target.setAutoAttach", .params = .{ .autoAttach = true, .waitForDebuggerOnStart = false } });
     try ctx.processMessage(.{ .id = 70, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     const target = try testing.firstTarget(bc);
     {
         const frame = target.mainFrame() orelse unreachable;
@@ -3019,7 +3117,7 @@ test "cdp.frame: first navigation of a pristine bootstrap about:blank navigates 
 
     var bc = try ctx.loadBrowserContext(.{ .id = "BID-PRS", .target_id = "TID-PRS-000000".* });
     const target = try testing.firstTarget(bc);
-    _ = try target.attachPrimarySession("SID-PRS");
+    _ = try target.attachPrimarySession("SID-PRS", &bc.cdp.link);
     _ = try bc.session.createPage();
     const before = target.mainFrame() orelse unreachable;
     try testing.expectEqualSlices(u8, "about:blank", before.url);
@@ -3045,10 +3143,9 @@ test "cdp.frame: anchor click sends Referer matching the originating page" {
     defer ctx.deinit();
 
     const cdp_inst = ctx.cdp();
-    _ = try cdp_inst.createBrowserContext();
-    var bc = cdp_inst.browser_context.?;
+    const bc = try cdp_inst.createBrowserContext();
     bc.id = "BID-A18";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18", &bc.cdp.link);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A18-000000".*;
 
@@ -3096,10 +3193,9 @@ test "cdp.frame: address-bar Page.navigate sends no Referer" {
     defer ctx.deinit();
 
     const cdp_inst = ctx.cdp();
-    _ = try cdp_inst.createBrowserContext();
-    var bc = cdp_inst.browser_context.?;
+    const bc = try cdp_inst.createBrowserContext();
     bc.id = "BID-A18B";
-    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18B");
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-A18B", &bc.cdp.link);
     const target = try testing.firstTarget(bc);
     target.target_id = "TID-A18B-00000".*;
 
@@ -3492,6 +3588,45 @@ test "cdp.frame: a fragment navigation to the current URL emits Page.navigatedWi
     });
 }
 
+test "cdp.frame: Page.navigate to a new fragment of the current URL stays in the document" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-NF", .session_id = "SID-NF", .target_id = "TID-NF-0000000".*, .url = "hi.html" });
+    const target = try testing.firstTarget(bc);
+    const live = target.mainPage() orelse unreachable;
+
+    {
+        const frame = target.mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.kept = 1", null);
+    }
+
+    try ctx.processMessage(.{ .id = 60, .method = "Page.navigate", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html#a" } });
+
+    // Chrome answers a same-document navigation without a loaderId.
+    try ctx.expectSentResult(.{ .frameId = "FID-0000000001" }, .{ .id = 60 });
+    try ctx.expectSentEvent("Page.navigatedWithinDocument", .{
+        .frameId = "FID-0000000001",
+        .navigationType = "fragment",
+        .url = "http://127.0.0.1:9582/src/browser/tests/hi.html#a",
+    }, .{ .session_id = "SID-NF" });
+
+    // No new page: the document, and its script state, stay.
+    try testing.expectEqual(null, bc.session.replacementOf(live));
+    try testing.expect(live == target.mainPage().?);
+    const frame = target.mainFrame() orelse unreachable;
+    try testing.expect(std.mem.endsWith(u8, frame.url, "/hi.html#a"));
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const v = try ls.local.exec("window.kept === 1 && location.hash === '#a'", null);
+    try testing.expect(v.toBool());
+}
+
 test "cdp.frame: Page.navigatedWithinDocument precedes navigations from listeners" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -3538,4 +3673,39 @@ fn expectNavigatedWithinDocument(ctx: *testing.TestContext, expected: []const []
         i += 1;
     }
     try testing.expectEqual(expected.len, i);
+}
+
+test "cdp.page: Page events reach the other sessions that enabled Page" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-PE", .session_id = "SID-PE", .url = "hi.html", .target_id = "FID-00000000PE".* });
+    const target = try testing.firstTarget(bc);
+    _ = try bc.attachSession(target, "SID-ON", null, &bc.cdp.link);
+    _ = try bc.attachSession(target, "SID-OFF", null, &bc.cdp.link);
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable", .sessionId = "SID-ON" });
+    try ctx.processMessage(.{ .id = 2, .method = "Page.enable", .sessionId = "SID-OFF" });
+    try ctx.processMessage(.{ .id = 3, .method = "Page.disable", .sessionId = "SID-OFF" });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-OFF" });
+
+    {
+        const frame = target.mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("location.assign('http://127.0.0.1:65534/unreachable')", null);
+    }
+    // Outside the scope: the navigation destroys the page it's entered on.
+    try testing.waitForPage(bc);
+
+    const navigated = .{ .frame = .{ .url = "http://127.0.0.1:65534/unreachable" } };
+    try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-PE" });
+    try ctx.expectSentEvent("Page.frameNavigated", navigated, .{ .session_id = "SID-ON" });
+    try ctx.expectSentEvent("Page.loadEventFired", null, .{ .session_id = "SID-ON" });
+
+    // the primary gets them without enabling Page, a disabled session doesn't
+    for (ctx.received.items) |msg| {
+        const session_id = msg.object.get("sessionId") orelse continue;
+        try testing.expect(std.mem.eql(u8, session_id.string, "SID-OFF") == false or msg.object.get("method") == null);
+    }
 }

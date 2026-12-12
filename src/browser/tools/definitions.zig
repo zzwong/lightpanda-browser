@@ -30,6 +30,10 @@ const cascade_prose = @import("search.zig").cascade_prose;
 const inline_image_max_width = tools.inline_image_max_width;
 const inline_image_max_height = tools.inline_image_max_height;
 
+const popup_wait_property =
+    \\"waitForPopup": {"type":"boolean","default":true,"description":"Set false only on known pages where delayed popups can be ignored. Synchronous popups are still followed."}
+;
+
 /// Per-tool LLM-facing metadata. Tool identity (name + predicates) lives
 /// on the enclosing `Tool` enum; this struct just carries the strings.
 const url_params_schema = minify(
@@ -163,7 +167,7 @@ pub fn of(tool: Tool) Definition {
                 \\  "properties": {
                 \\    "script": { "type": "string", "description": "JavaScript run in the page context. A bare trailing expression, or `return` with top-level `await`, is the result." },
                 \\    "url": { "type": "string", "description": "Optional URL to navigate to before evaluating. An empty string is treated as omitted." },
-                \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds. Defaults to 10000." },
+                \\    "timeout": { "type": "integer", "description": "Optional timeout in milliseconds for the navigation to `url`; it does not bound the script. Defaults to 10000." },
                 \\    "save": { "type": "string", "description": "Optional bridge-store key. The evaluate's return value is stored under this name and re-exposed as `lp.<name>` to subsequent evaluates. Objects, arrays, and strings are serialized automatically — no JSON.stringify needed." }
                 \\  },
                 \\  "required": ["script"]
@@ -172,7 +176,7 @@ pub fn of(tool: Tool) Definition {
         },
         .extract => .{
             .description =
-            \\Extract structured data from the current page (navigate first). `schema` is a JSON object (passed as a string) mapping output field names to CSS-selector specs. It is NOT a JSON Schema — no "type"/"properties" wrappers; the keys ARE your output fields. Value shapes:
+            \\Extract structured data from the current page (navigate first). `schema` is a JSON object mapping output field names to CSS-selector specs. It is NOT a JSON Schema — no "type"/"properties" wrappers; the keys ARE your output fields. Value shapes:
             \\```text
             \\"<sel>"                                → first match's text (trimmed; null if no match)
             \\["<sel>"]                              → every match's text (string[])
@@ -198,7 +202,7 @@ pub fn of(tool: Tool) Definition {
                 \\{
                 \\  "type": "object",
                 \\  "properties": {
-                \\    "schema": { "type": "string", "description": "Extraction schema as a string: a JSON object literal mapping output field names to CSS-selector specs (see tool description). Not a JSON Schema." },
+                \\    "schema": { "type": "object", "description": "Extraction schema: an object mapping output field names to CSS-selector specs (see tool description). Not a JSON Schema." },
                 \\    "save": { "type": "string", "description": "Optional bridge-store key. The extracted JSON is stored under this name and exposed as `lp.<name>` in subsequent /evaluate calls." }
                 \\  },
                 \\  "required": ["schema"]
@@ -316,7 +320,8 @@ pub fn of(tool: Tool) Definition {
                 \\  "type": "object",
                 \\  "properties": {
                 \\    "selector": { "type": "string", "description": "CSS selector of the element to click. Preferred over backendNodeId." },
-                \\    "backendNodeId": { "type": "integer", "description": "The backend node ID of the element to click." }
+                \\    "backendNodeId": { "type": "integer", "description": "The backend node ID of the element to click." },
+            ++ popup_wait_property ++
                 \\  }
                 \\}
             ),
@@ -417,7 +422,8 @@ pub fn of(tool: Tool) Definition {
                 \\  "properties": {
                 \\    "key": { "type": "string", "description": "The key to press (e.g. 'Enter', 'Tab', 'a')." },
                 \\    "selector": { "type": "string", "description": "Optional CSS selector of the element to target. Preferred over backendNodeId." },
-                \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID of the element to target. Defaults to the document when neither selector nor backendNodeId is provided; 0 is treated as omitted." }
+                \\    "backendNodeId": { "type": "integer", "description": "Optional backend node ID of the element to target. Defaults to the focused element (document.activeElement) when neither selector nor backendNodeId is provided; 0 is treated as omitted." },
+            ++ popup_wait_property ++
                 \\  },
                 \\  "required": ["key"]
                 \\}
@@ -494,13 +500,13 @@ pub fn of(tool: Tool) Definition {
             ),
         },
         .getEnv => .{
-            .description = "With `name`: read an LP_* env var (other namespaces report as not set) — for non-secret config only (base URLs, flags). Without `name`: list LP_* names that are set (no values) — safe credential discovery. For secrets, pass `$LP_*` placeholders in tool args; never request a credential by name (the value would land in your context).",
-            .summary = "Read or list LP_* env vars",
+            .description = "List the LP_* env vars that are set, or with `name` say whether one is set. Never returns values: pass `$LP_*` placeholders in other tools' args and the browser substitutes them, so the value stays out of your context.",
+            .summary = "List or check LP_* env vars",
             .input_schema = minify(
                 \\{
                 \\  "type": "object",
                 \\  "properties": {
-                \\    "name": { "type": "string", "description": "Optional. If provided, must start with LP_; returns the value. If omitted, returns the list of LP_* names that are set." }
+                \\    "name": { "type": "string", "description": "Optional. An LP_* name to check. If omitted, returns the list of LP_* names that are set." }
                 \\  }
                 \\}
             ),

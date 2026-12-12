@@ -373,6 +373,7 @@ const LpBox = extern struct {
 const BOX_OUTLINE: u32 = 1 << 0;
 const BOX_CLIP: u32 = 1 << 1;
 const BOX_NOWRAP: u32 = 1 << 2;
+const BOX_CLIP_LINES: u32 = 1 << 3;
 
 const LpRenderOpts = extern struct {
     width: u32,
@@ -391,6 +392,7 @@ const SPAN_UNDERLINE: u32 = 1 << 2;
 const SPAN_MONO: u32 = 1 << 3;
 const SPAN_STRIKE: u32 = 1 << 4;
 const SPAN_HAS_COLOR: u32 = 1 << 5;
+const SPAN_HIDDEN: u32 = 1 << 6;
 
 const BLOCK_TIGHT: u8 = 1 << 0;
 
@@ -543,6 +545,7 @@ const LpAbi = extern struct {
     box_outline: u32,
     box_clip: u32,
     box_nowrap: u32,
+    box_clip_lines: u32,
 
     opts_size: u32,
     opts_align: u32,
@@ -644,6 +647,7 @@ const LpAbi = extern struct {
     span_mono: u32,
     span_strike: u32,
     span_has_color: u32,
+    span_hidden: u32,
 
     block_heading: u32,
     block_pre: u32,
@@ -1220,6 +1224,7 @@ const BoxCollector = struct {
     link: u8 = 0,
     mono: u8 = 0,
     pre: u8 = 0,
+    hidden: bool = false,
 
     const Error = Allocator.Error;
 
@@ -1231,12 +1236,19 @@ const BoxCollector = struct {
     const Close = union(enum) {
         none,
         // an element folded into its box's text
-        inline_element: Style,
+        inline_element: InlineClose,
         box: BoxClose,
+    };
+
+    const InlineClose = struct {
+        style: Style,
+        // The parent's, restored
+        hidden: bool,
     };
 
     const BoxClose = struct {
         style: Style,
+        hidden: bool,
         // A block: the text after it goes below it
         breaks: bool,
         index: u32,
@@ -1336,6 +1348,8 @@ const BoxCollector = struct {
         }
         const style: Style = .of(el, tag);
         const content = self.tree.content(el, display == .flex or display == .grid);
+        const parent_hidden = self.hidden;
+        self.hidden = style_manager.hasVisibilityHiddenInherited(el);
 
         // An item of a column flex or a one-column grid is blockified,
         // whatever its display: a block of its own (flowRole and alongside
@@ -1345,12 +1359,12 @@ const BoxCollector = struct {
         // Lays out as a box of its own: a block, a positioned box, a flex
         // row's item or a table cell, a grid item, a replaced element
         const owns_box = role != .line or stacked or isReplaced(tag) or switch (style_manager.alongside(el)) {
-            .row, .grid => true,
+            .row, .grid, .float => true,
             .block, .line => false,
         };
         if (owns_box == false) {
             self.applyStyle(style, 1);
-            return self.open(.init(content), .{ .inline_element = style });
+            return self.open(.init(content), .{ .inline_element = .{ .style = style, .hidden = parent_hidden } });
         }
 
         const breaks = role == .block or stacked;
@@ -1362,10 +1376,19 @@ const BoxCollector = struct {
         const width = finite(page_layout.boxWidth(el, owner));
         const font_size = finite(style_manager.computedFontSize(el));
         var flags = self.box_flags;
+        if (self.hidden) {
+            // Still laid out, so its box keeps its place, but nothing paints
+            flags &= ~BOX_OUTLINE;
+        }
         if (tag == .img) {
             // An image's alt stands in for its pixels, so it stays inside
             // them, as in a broken image Chrome sizes
             flags |= BOX_CLIP;
+        }
+        const clips = style_manager.overflowClipAxes(el);
+        if (clips.x or clips.y) {
+            // Only the lines that fit its height
+            flags |= BOX_CLIP_LINES;
         }
         if (style_manager.whiteSpace(el).wrap == false) {
             flags |= BOX_NOWRAP;
@@ -1399,7 +1422,7 @@ const BoxCollector = struct {
                 self.italic -= 1;
             }
         }
-        return self.open(.init(content), .{ .box = .{ .style = style, .breaks = breaks, .index = index } });
+        return self.open(.init(content), .{ .box = .{ .style = style, .hidden = parent_hidden, .breaks = breaks, .index = index } });
     }
 
     fn isStackedItem(el: *Element, style_manager: *StyleManager) bool {
@@ -1413,9 +1436,13 @@ const BoxCollector = struct {
     fn close(self: *BoxCollector, close_with: Close) Error!void {
         switch (close_with) {
             .none => {},
-            .inline_element => |style| self.applyStyle(style, -1),
+            .inline_element => |inline_el| {
+                self.applyStyle(inline_el.style, -1);
+                self.hidden = inline_el.hidden;
+            },
             .box => |b| {
                 self.applyStyle(b.style, -1);
+                self.hidden = b.hidden;
                 try self.endSegment(self.segment());
                 _ = self.segments.pop();
                 if (b.breaks) {
@@ -1444,6 +1471,7 @@ const BoxCollector = struct {
         if (self.italic > 0) flags |= SPAN_ITALIC;
         if (self.link > 0) flags |= SPAN_UNDERLINE | SPAN_HAS_COLOR;
         if (self.mono > 0 or self.pre > 0) flags |= SPAN_MONO;
+        if (self.hidden) flags |= SPAN_HIDDEN;
         return flags;
     }
 
@@ -1582,6 +1610,7 @@ test "browser.screenshot: rust abi matches" {
         .box_outline = BOX_OUTLINE,
         .box_clip = BOX_CLIP,
         .box_nowrap = BOX_NOWRAP,
+        .box_clip_lines = BOX_CLIP_LINES,
 
         .opts_size = @sizeOf(LpRenderOpts),
         .opts_align = @alignOf(LpRenderOpts),
@@ -1683,6 +1712,7 @@ test "browser.screenshot: rust abi matches" {
         .span_mono = SPAN_MONO,
         .span_strike = SPAN_STRIKE,
         .span_has_color = SPAN_HAS_COLOR,
+        .span_hidden = SPAN_HIDDEN,
 
         .block_heading = @backingInt(LpBlock.Kind.heading),
         .block_pre = @backingInt(LpBlock.Kind.pre),
@@ -2186,6 +2216,31 @@ test "browser.screenshot: layout boxes sit where the layout puts them" {
     try testing.expectEqual("after", try boxText(boxes[6], arena));
 }
 
+test "browser.screenshot: layout boxes keep visibility:hidden in place, unpainted" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    _ = try layoutTestBody(frame,
+        \\<div style="visibility: hidden">gone <p style="visibility: visible">back</p></div><p>a <span style="visibility: hidden">b</span> c</p>
+    );
+    const arena = testing.arena_allocator;
+    const boxes = try collectBoxes(arena, .{ .root = frame.document.asNode() }, .{ .width = 400, .mode = .layout, .outline = true }, frame);
+
+    // html, body, div, its visible p, the p
+    try testing.expectEqual(5, boxes.len);
+    try testing.expectEqual(0, boxes[2].flags);
+    try testing.expectEqual(SPAN_HIDDEN, boxes[2].spans[0].flags);
+    try testing.expectEqual(BOX_OUTLINE, boxes[3].flags);
+    try testing.expectEqual("back", try boxText(boxes[3], arena));
+    try testing.expectEqual(0, boxes[3].spans[0].flags);
+
+    // The hidden word keeps its room on the line
+    try testing.expectEqual("a b c", try boxText(boxes[4], arena));
+    try testing.expectEqual(3, boxes[4].spans_len);
+    try testing.expectEqual(0, boxes[4].spans[0].flags);
+    try testing.expectEqual(SPAN_HIDDEN, boxes[4].spans[1].flags);
+    try testing.expectEqual(0, boxes[4].spans[2].flags);
+}
+
 test "browser.screenshot: layout boxes of a one-column grid's inline items" {
     const frame = try testing.createFrame();
     defer testing.test_session.closeAllPages();
@@ -2257,6 +2312,50 @@ test "browser.screenshot: layout png draws an img's alt only inside its box" {
 
     const boxes = try collectBoxes(testing.arena_allocator, .{ .root = frame.document.asNode() }, .{ .width = 320, .mode = .layout }, frame);
     try testing.expectEqual(BOX_CLIP, boxes[boxes.len - 1].flags);
+}
+
+test "browser.screenshot: layout png clips a box's text to its overflow" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const body = try layoutTestBody(frame, "");
+    const Render = struct {
+        frame: *Frame,
+        body: *Node,
+
+        fn draw(self: @This(), html: []const u8) ![]const u8 {
+            while (self.body.firstChild()) |child| {
+                _ = try self.body.removeChild(child, self.frame);
+            }
+            try Frame.parse.htmlAsChildren(self.frame, self.body, html);
+            var aw: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+            _ = try png(testing.arena_allocator, .{ .root = self.frame.document.asNode() }, .{ .width = 320, .mode = .layout }, &aw.writer, self.frame);
+            return aw.written();
+        }
+    };
+    const render: Render = .{ .frame = frame, .body = body };
+
+    // A screen-reader-only heading (GitHub's .sr-only) paints nothing
+    // (after a tall div, so the raster reaches past the 1px box)
+    const tall = "<div style='height: 200px'></div>";
+    const sr_only = "position: absolute; top: 0; width: 1px; height: 1px; overflow: hidden";
+    const blank = try render.draw(tall ++ "<h2 style='" ++ sr_only ++ "'></h2>");
+    const hidden = try render.draw(tall ++ "<h2 style='" ++ sr_only ++ "'><span>Folders and files</span></h2>");
+    try testing.expectEqual(true, std.mem.eql(u8, blank, hidden));
+
+    const boxes = try collectBoxes(testing.arena_allocator, .{ .root = frame.document.asNode() }, .{ .width = 320, .mode = .layout }, frame);
+    try testing.expectEqual(BOX_CLIP_LINES, boxes[boxes.len - 1].flags);
+
+    // A line that fits the height is drawn whole, past the right edge
+    const nowrap = "position: absolute; top: 0; width: 10px; height: 40px; overflow: hidden; white-space: nowrap";
+    const blank_line = try render.draw(tall ++ "<div style='" ++ nowrap ++ "'></div>");
+    const short = try render.draw(tall ++ "<div style='" ++ nowrap ++ "'>add make</div>");
+    const long = try render.draw(tall ++ "<div style='" ++ nowrap ++ "'>add make fmt</div>");
+    try testing.expectEqual(false, std.mem.eql(u8, blank_line, short));
+    try testing.expectEqual(false, std.mem.eql(u8, short, long));
+
+    // Without the overflow, the text spills out of the box and paints
+    const shown = try render.draw(tall ++ "<h2 style='position: absolute; top: 0; width: 1px; height: 1px'><span>Folders and files</span></h2>");
+    try testing.expectEqual(false, std.mem.eql(u8, blank, shown));
 }
 
 test "browser.screenshot: --render-font faces fill what DejaVu lacks" {

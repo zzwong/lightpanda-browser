@@ -186,7 +186,7 @@ const ListChange = struct {
         if (option._selected) {
             self.last_selected = option;
         }
-        if (self.has_enabled == false and option.asElement().isDisabled() == false) {
+        if (self.has_enabled == false and optionDisabled(option) == false) {
             self.has_enabled = true;
         }
     }
@@ -285,11 +285,29 @@ fn resetToDefaultSelection(self: *const Select) void {
 fn selectFirstEnabled(self: *const Select) void {
     var it = OptionIterator.init(self);
     while (it.next()) |option| {
-        if (option.asElement().isDisabled() == false) {
+        if (optionDisabled(option) == false) {
             option._selected = true;
             return;
         }
     }
+}
+
+// Disabled as the selectedness algorithm means it: by its own attribute or an
+// <optgroup>'s, not by a disabled <select> or <fieldset> (which still shows a
+// selected option, and keeps it when enabled), unlike Element.isDisabled.
+// https://html.spec.whatwg.org/multipage/form-elements.html#concept-option-disabled
+fn optionDisabled(option: *const Option) bool {
+    const element = option.asConstElement();
+    if (element.getAttributeInterned("disabled") != null) {
+        return true;
+    }
+    var node = element.asConstNode()._parent;
+    while (node) |n| : (node = n._parent) {
+        if (n.is(Select) != null) return false;
+        const optgroup = n.is(Element.Html.OptGroup) orelse continue;
+        return optgroup.asElement().getAttributeInterned("disabled") != null;
+    }
+    return false;
 }
 
 // A menu list (Blink's UsesMenuList) always shows a selected option when it
@@ -376,6 +394,25 @@ pub fn setSelectedIndex(self: *Select, index: i32, frame: *Frame) !void {
 // the `multiple` attribute is present, "select-one" otherwise.
 pub fn getType(self: *const Select) []const u8 {
     return if (self.getMultiple()) "select-multiple" else "select-one";
+}
+
+// select[index] and select.item(index): the select's option at that index.
+fn getOptionAt(self: *Select, index: usize, frame: *Frame) ?*Element {
+    var options = collections.NodeLive(.select_options).init(self.asNode(), {}, frame);
+    return options.getAtIndex(index, frame);
+}
+
+fn item(self: *Select, index: i32, frame: *Frame) ?*Element {
+    if (index < 0) {
+        return null;
+    }
+    return self.getOptionAt(@intCast(index), frame);
+}
+
+// select.namedItem(name): the first option whose id or name is `name`.
+fn namedItem(self: *Select, name: []const u8, frame: *Frame) ?*Element {
+    var options = collections.NodeLive(.select_options).init(self.asNode(), {}, frame);
+    return options.getByName(name);
 }
 
 fn getOptions(self: *Select, frame: *Frame) !*collections.HTMLOptionsCollection {
@@ -584,6 +621,9 @@ pub const JsApi = struct {
     pub const willValidate = bridge.accessor(Select.getWillValidate, null, .{});
     pub const validity = bridge.accessor(Select.getValidity, null, .{});
     pub const validationMessage = bridge.accessor(Select.getValidationMessage, null, .{});
+    pub const @"[int]" = bridge.indexed(Select.getOptionAt, null, .{ .null_as_undefined = true });
+    pub const item = bridge.function(Select.item, .{});
+    pub const namedItem = bridge.function(Select.namedItem, .{});
     pub const add = bridge.function(Select.add, .{ .ce_reactions = true });
     pub const remove = bridge.function(Select.remove, .{ .ce_reactions = true });
     pub const checkValidity = bridge.function(Select.checkValidity, .{});
