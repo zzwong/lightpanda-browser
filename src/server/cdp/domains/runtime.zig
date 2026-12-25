@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const lp = @import("lightpanda");
 
 const CDP = @import("../CDP.zig");
 const js = @import("../../../browser/js/js.zig");
@@ -574,6 +575,37 @@ test "cdp.runtime: an exception whose error event is cancelled is not reported" 
     try testing.expectEqual(1, try countSentEvents(&ctx, "Runtime.exceptionThrown", "SID-X"));
 }
 
+test "cdp.runtime: an exception reported while reporting is still uncaught" {
+    testing.expectLog(&.{ .page_error, .page_error });
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-EXC4", .url = "hi.html", .target_id = "FID-000000EXC4".* });
+    try ctx.processMessage(.{ .id = 63, .method = "Runtime.enable" });
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    // The error listener's own exception fires no second error event, as in
+    // Chrome, but is still sent; then the outer one, left uncancelled.
+    _ = try ls.local.exec(
+        \\window.events = 0;
+        \\window.addEventListener('error', () => { window.events += 1; throw 'inner'; });
+        \\reportError('outer');
+    , null);
+
+    try ctx.expectSentEvent("Runtime.exceptionThrown", .{
+        .exceptionDetails = .{ .exception = .{ .type = "string", .value = "inner" } },
+    }, .{});
+    try ctx.expectSentEvent("Runtime.exceptionThrown", .{
+        .exceptionDetails = .{ .exception = .{ .type = "string", .value = "outer" } },
+    }, .{});
+    try testing.expectEqual(2, try countSentEvents(&ctx, "Runtime.exceptionThrown", "SID-X"));
+    try testing.expectEqual(1, try (try ls.local.exec("window.events", null)).toI32());
+}
+
 test "cdp.runtime: an unhandled rejection emits Runtime.exceptionThrown once" {
     testing.expectLog(&.{.page_error});
 
@@ -732,6 +764,47 @@ test "cdp.runtime: consoleAPICalled carries the id of the context it was logged 
     _ = try child_ls.local.exec("console.log('child'); console.log()", null);
     try ctx.expectSentEvent("Runtime.consoleAPICalled", .{ .executionContextId = child_context_id, .args = &.{.{ .value = "child" }} }, .{});
     try ctx.expectSentEvent("Runtime.consoleAPICalled", .{ .executionContextId = child_context_id, .args = &.{} }, .{});
+}
+
+test "cdp.runtime: consoleAPICalled and exceptionThrown are stamped in milliseconds since the epoch" {
+    testing.expectLog(&.{.page_error});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-TS", .url = "hi.html", .target_id = "FID-00000000TS".* });
+    try ctx.processMessage(.{ .id = 60, .method = "Runtime.enable" });
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    const before = lp.datetime.milliTimestamp(.real);
+    _ = try ls.local.exec(
+        \\console.log('hi');
+        \\document.body.setAttribute('onclick', "throw new Error('boom')");
+        \\document.body.click();
+    , null);
+    const after = lp.datetime.milliTimestamp(.real);
+
+    var found: usize = 0;
+    var i: usize = 0;
+    while (try ctx.getSentMessage(i)) |msg| : (i += 1) {
+        if (msg != .object) continue;
+        const method = msg.object.get("method") orelse continue;
+        if (method != .string) continue;
+        if (!std.mem.eql(u8, method.string, "Runtime.consoleAPICalled") and !std.mem.eql(u8, method.string, "Runtime.exceptionThrown")) continue;
+        const ts = msg.object.get("params").?.object.get("timestamp").?;
+        const value: u64 = switch (ts) {
+            .integer => |n| @intCast(n),
+            .float => |f| @intFromFloat(f),
+            else => return error.BadTimestamp,
+        };
+        try testing.expect(value >= before and value <= after);
+        found += 1;
+    }
+    try testing.expectEqual(2, found);
 }
 
 test "cdp.runtime: consoleAPICalled type matches the console method" {

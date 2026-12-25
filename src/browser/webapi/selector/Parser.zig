@@ -33,6 +33,12 @@ const Allocator = std.mem.Allocator;
 const Parser = @This();
 
 input: []const u8,
+/// How many functional pseudo-classes enclose `input`.
+depth: u8 = 0,
+
+/// This has to stay above `StyleManager.MAX_AT_RULE_NESTING`. Nested style
+/// rule resolves to at least one `:is()` per level.
+const max_depth: u8 = 64;
 
 // need an explicit error set because the function is recursive
 const ParseError = error{
@@ -172,7 +178,11 @@ fn parseSelectors(arena: Allocator, input: []const u8, keep_never_matching: bool
 }
 
 fn parse(arena: Allocator, input: []const u8) ParseError!Selector.Selector {
-    var parser = Parser{ .input = input };
+    return parseAtDepth(arena, input, 0);
+}
+
+fn parseAtDepth(arena: Allocator, input: []const u8, depth: u8) ParseError!Selector.Selector {
+    var parser = Parser{ .input = input, .depth = depth };
     const first = try parser.parseCompound(arena);
 
     var segments: Scratch(Segment) = .{};
@@ -315,7 +325,11 @@ fn absolutize(arena: Allocator, selector: Selector.Selector, combinator: Combina
 fn parsePart(self: *Parser, arena: Allocator) !Part {
     return switch (self.peek()) {
         '#' => .{ .id = try self.id(arena) },
-        '.' => .{ .class = try self.class(arena) },
+        '.' => blk: {
+            const name = try self.class(arena);
+            // An escaped separator (.a\20 b): no class has one in its name
+            break :blk if (std.mem.findAny(u8, name, "\t\n\x0C\r ") != null) .never else .{ .class = name };
+        },
         '*' => blk: {
             self.input = self.input[1..];
             break :blk .universal;
@@ -373,6 +387,14 @@ fn peek(self: *const Parser) u8 {
         return 0;
     }
     return input[0];
+}
+
+fn parseArgument(self: *Parser, arena: Allocator) ParseError!Selector.Selector {
+    if (self.depth >= max_depth) {
+        return error.InvalidSelector;
+    }
+    // One selector of a functional pseudo-class's argument list, up to its `,` or `)`.
+    return parseAtDepth(arena, self.consumeUntilCommaOrParen(), self.depth + 1);
 }
 
 fn consumeUntilCommaOrParen(self: *Parser) []const u8 {
@@ -673,7 +695,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
                 // Parse a full selector (with potential combinators and compounds)
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try self.parseArgument(arena);
                 if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
                 try selectors.append(arena, selector);
 
@@ -696,7 +718,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
         if (std.mem.eql(u8, name, "host")) {
             // :host(<compound-selector>)
             _ = self.skipSpaces();
-            const selector = try parse(arena, self.consumeUntilCommaOrParen());
+            const selector = try self.parseArgument(arena);
             if (selector.segments().len != 0 or selector.hasPseudoElement()) {
                 return error.InvalidPseudoClass;
             }
@@ -714,7 +736,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == ')') break;
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try self.parseArgument(arena);
                 // Invalid here, so the forgiving list drops it.
                 if (!selector.hasPseudoElement()) try selectors.append(arena, selector);
 
@@ -742,7 +764,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == ')') break;
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try self.parseArgument(arena);
                 if (!selector.hasPseudoElement()) try selectors.append(arena, selector);
 
                 _ = self.skipSpaces();
@@ -776,7 +798,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 // https://drafts.csswg.org/selectors-4/#relational
                 const combinator = self.parseCombinator();
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try self.parseArgument(arena);
                 if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
                 try selectors.append(arena, try absolutize(arena, selector, combinator));
 
@@ -914,7 +936,7 @@ fn parseNthOf(self: *Parser, arena: Allocator) !?[]const Selector.Selector {
     while (true) {
         if (self.peek() == ')' or self.peek() == 0) return error.InvalidPseudoClass;
 
-        const selector = try parse(arena, self.consumeUntilCommaOrParen());
+        const selector = try self.parseArgument(arena);
         if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
         try selectors.append(arena, selector);
 
@@ -2233,7 +2255,7 @@ test "Selector: Parser escaped newline ends an identifier" {
     }
 }
 
-test "Selector: Parser.attribute values that can never match" {
+test "Selector: Parser.parts that can never match" {
     const arena = testing.arena_allocator;
 
     const never = [_][]const u8{ "[a^=\"\"]", "[a$=\"\"]", "[a*=\"\" i]", "[a~=\"\"]", "[a~=\"b c\"]", "[a~=\"b\\9 c\"]" };
@@ -2241,6 +2263,12 @@ test "Selector: Parser.attribute values that can never match" {
         var parser = Parser{ .input = input };
         const part = try parser.attribute(arena);
         try testing.expectEqual(.never, std.meta.activeTag(part));
+    }
+
+    const never_class = [_][]const u8{ ".a\\ b", ".a\\20 b", ".\\9 a" };
+    for (never_class) |input| {
+        var parser = Parser{ .input = input };
+        try testing.expectEqual(.never, std.meta.activeTag(try parser.parsePart(arena)));
     }
 
     // = and |= with an empty value can still match an empty attribute

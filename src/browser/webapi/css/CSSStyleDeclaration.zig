@@ -115,7 +115,7 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     const owner = element.ownerFrame(frame) orelse return "";
     const style_manager = &owner._style_manager;
     const id = style_manager.customPropertyId(element, normalized) orelse return "";
-    return std.mem.trim(u8, style_manager.customPropertyValue(element, id) orelse "", &std.ascii.whitespace);
+    return std.mem.trim(u8, style_manager.customPropertyValue(frame.local_arena, element, id) orelse "", &std.ascii.whitespace);
 }
 
 pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Frame) []const u8 {
@@ -130,6 +130,11 @@ pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id
         // (popmotion) regex it as matrix()/matrix3d() and crash on anything
         // else.
         return resolvedTransform(value, frame);
+    }
+
+    // A color property set to currentcolor is the element's color
+    if (id != .color and isColorProperty(id) and std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, &std.ascii.whitespace), "currentcolor")) {
+        return self.getKnownPropertyValue(.color, frame);
     }
 
     if (isColorProperty(id)) {
@@ -264,12 +269,12 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
     }
     const element = self._owner.computed;
     const owner = element.ownerFrame(frame) orelse {
-        return uaDefaultValue(element, id) orelse initialValue(id);
+        return uaDefaultValue(frame.local_arena, element, id, frame) orelse initialValue(id);
     };
     const style_manager = &owner._style_manager;
 
     if (properties.knownName(id) == null) {
-        return style_manager.customPropertyValue(element, id) orelse "";
+        return style_manager.customPropertyValue(frame.local_arena, element, id) orelse "";
     }
 
     switch (id) {
@@ -299,9 +304,18 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
                     .@"margin-left" => layout.marginOn(element, .left, owner),
                     else => unreachable,
                 };
-                return frame.local_arena.print("{d}px", .{used}) catch "0px";
+                if (id == .width or id == .height) {
+                    return frame.local_arena.print("{d}px", .{used}) catch "0px";
+                }
+                // Margins are stored as f32: printed at that precision,
+                // 21.44 reads as 21.44
+                return frame.local_arena.print("{d}px", .{@as(f32, @floatCast(used))}) catch "0px";
             }
         },
+        .top => if (computedInset(.vertical, .start, element, style_manager, owner, frame)) |value| return value,
+        .bottom => if (computedInset(.vertical, .end, element, style_manager, owner, frame)) |value| return value,
+        .left => if (computedInset(.horizontal, .start, element, style_manager, owner, frame)) |value| return value,
+        .right => if (computedInset(.horizontal, .end, element, style_manager, owner, frame)) |value| return value,
         else => {},
     }
     const inherited = declaredOrInherited(frame.local_arena, style_manager, element, id, owner);
@@ -324,16 +338,94 @@ fn computedLength(id: properties.Id, inherited: Inherited, element: *Element, st
     const ctx: LengthContext = .{
         .style_manager = style_manager,
         .element = if (is_number) element else inherited.from,
+        .box = element,
         .arena = arena,
         .owner = owner,
     };
     return lengths.computed(arena, id, inherited.value, Cascade.grammarMode(id, owner), ctx) catch inherited.value;
 }
 
+const InsetEnd = enum { start, end };
+
+/// A positioned box's inset in px. Null means the value should be read as it's
+/// declared.
+fn computedInset(comptime axis: layout.Axis, comptime end: InsetEnd, element: *Element, style_manager: *StyleManager, owner: *Frame, frame: *Frame) ?[]const u8 {
+    const position = style_manager.position(element);
+    if (position == .static) {
+        return null;
+    }
+    if (style_manager.isHidden(element, .{}) or style_manager.hasDisplayContents(element)) {
+        return null;
+    }
+    if (element._type == .svg) {
+        const parent = element.asNode().parentElement() orelse return null;
+        if (parent._type == .svg) {
+            // svg box value is kept as-is
+            return null;
+        }
+    }
+
+    const ids: [2]properties.Id = switch (axis) {
+        .vertical => .{ .top, .bottom },
+        .horizontal => .{ .left, .right },
+    };
+    const own = insetPx(axis, ids[@backingInt(end)], element, style_manager, owner, frame);
+    const used = switch (own) {
+        .px => |px| px,
+        .other => return null,
+        .auto => switch (position) {
+            .static, .sticky => return null,
+            .relative => switch (insetPx(axis, ids[1 - @backingInt(end)], element, style_manager, owner, frame)) {
+                .px => |px| -px,
+                .auto => 0,
+                .other => return null,
+            },
+            .absolute, .fixed => layout.placedInsets(element, axis, owner)[@backingInt(end)],
+        },
+    };
+    return lengths.pxString(frame.local_arena, used) catch null;
+}
+
+const Inset = union(enum) {
+    px: f64,
+    auto,
+    // what we can't size
+    other,
+};
+
+fn insetPx(comptime axis: layout.Axis, id: properties.Id, element: *Element, style_manager: *StyleManager, owner: *Frame, frame: *Frame) Inset {
+    const arena = frame.local_arena;
+    const inherited = declaredOrInherited(arena, style_manager, element, id, owner);
+    if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, inherited.value, &std.ascii.whitespace), "auto")) {
+        return .auto;
+    }
+    const ctx: LengthContext = .{
+        .style_manager = style_manager,
+        .element = inherited.from,
+        .box = element,
+        .arena = arena,
+        .owner = owner,
+    };
+    const mode = Cascade.grammarMode(id, owner);
+    if (std.mem.indexOfScalar(u8, inherited.value, '%') == null) {
+        const px = lengths.toPx(inherited.value, null, mode, ctx) orelse return .other;
+        return .{ .px = px };
+    }
+    const base = layout.insetBase(element, axis, owner) orelse {
+        // A percentage of a height that isn't definite
+        return if (lengths.toPx(inherited.value, 0, mode, ctx) != null) .auto else .other;
+    };
+    const px = lengths.toPx(inherited.value, base, mode, ctx) orelse return .other;
+    return .{ .px = px };
+}
+
 const LengthContext = struct {
     owner: *Frame,
     arena: Allocator,
+    // whose font sizes an em
     element: *Element,
+    // whose value it is
+    box: *Element,
     style_manager: *StyleManager,
 
     pub fn em(self: LengthContext) f64 {
@@ -351,6 +443,24 @@ const LengthContext = struct {
 
     pub fn vh(self: LengthContext) f64 {
         return self.style_manager.viewportUnit(.height);
+    }
+
+    pub fn paddingBase(self: LengthContext) ?f64 {
+        const box = self.box;
+        const style_manager = self.style_manager;
+        if (style_manager.isHidden(box, .{}) or style_manager.hasDisplayContents(box) or style_manager.isPlainInline(box)) {
+            // kept as-is
+            return null;
+        }
+
+        if (box._type == .svg) {
+            const parent = box.asNode().parentElement() orelse return null;
+            if (parent._type == .svg) {
+                // svg box value is kept as-is
+                return null;
+            }
+        }
+        return layout.containingBlockWidth(box, self.owner);
     }
 };
 
@@ -416,7 +526,7 @@ fn declaredOrInherited(arena: Allocator, style_manager: *StyleManager, element: 
             .inherit => {},
             .unset => if (inherited == false) return .{ .value = initialValue(id), .from = current },
             .revert => {
-                if (uaDefaultValue(current, id)) |value| {
+                if (uaDefaultValue(arena, current, id, frame)) |value| {
                     return .{ .value = value, .from = current };
                 }
                 if (inherited == false) {
@@ -835,13 +945,7 @@ fn removeDeclared(self: *CSSStyleDeclaration, id: properties.Id, frame: *Frame) 
 fn syncStyleAttribute(self: *CSSStyleDeclaration, changed: ?properties.Id, frame: *Frame) !void {
     const element = switch (self._owner) {
         .inline_style => |el| el,
-        .rule => |rule| {
-            const css_rule = rule.asCSSRule();
-            if (changed) |id| {
-                return css_rule.declarationChanged(id, frame);
-            }
-            return css_rule.changed(frame);
-        },
+        .rule => |rule| return rule.asCSSRule().changed(frame),
         .none, .computed => return,
     };
     const css_text = try self.getCssText(frame);
@@ -1031,7 +1135,7 @@ fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
 
 fn isColorProperty(id: properties.Id) bool {
     return switch (id) {
-        .@"background-color", .@"border-block-end-color", .@"border-block-start-color", .@"border-bottom-color", .@"border-inline-end-color", .@"border-inline-start-color", .@"border-left-color", .@"border-right-color", .@"border-top-color", .color, .@"column-rule-color", .@"flood-color", .@"lighting-color", .@"outline-color", .@"stop-color", .@"text-decoration-color", .@"text-emphasis-color" => true,
+        .@"background-color", .@"border-block-end-color", .@"border-block-start-color", .@"border-bottom-color", .@"border-inline-end-color", .@"border-inline-start-color", .@"border-left-color", .@"border-right-color", .@"border-top-color", .color, .@"column-rule-color", .@"flood-color", .@"lighting-color", .@"outline-color", .@"stop-color", .@"text-decoration-color", .@"text-emphasis-color", .@"-webkit-text-fill-color" => true,
         else => false,
     };
 }
@@ -1543,9 +1647,8 @@ fn computedDisplay(style_manager: *StyleManager, element: *Element, frame: *Fram
         // reaches. A <noscript> or a closed <details>' content has no box
         // whatever its display, but reports the author's (Chrome).
         if (style_manager.hasDisplayNone(current)) {
-            if (style_manager.displayKeyword(current) == .ua or StyleManager.neverRendered(current) == false) {
-                return "none";
-            }
+            if (StyleManager.neverRendered(current) == false) return "none";
+            if (style_manager.displayKeyword(current) == .ua and StyleManager.neverRenderedReportsNone(current, frame)) return "none";
         }
         if (style_manager.hasDisplayContents(current)) {
             return "contents";
@@ -1560,11 +1663,35 @@ fn computedDisplay(style_manager: *StyleManager, element: *Element, frame: *Fram
     }
 }
 
+/// details > summary:first-of-type { display: list-item }
+fn isDetailsSummary(element: *const Element) bool {
+    const parent = element.asConstNode().parentElement() orelse return false;
+    const details = parent.is(Element.Html.Details) orelse return false;
+    return details.summary() == element;
+}
+
 /// The UA stylesheet's value for `element`, when it isn't the initial value.
-fn uaDefaultValue(element: *const Element, id: properties.Id) ?[]const u8 {
-    return switch (id) {
-        .display => getDefaultDisplay(element),
-        .color => getDefaultColor(element),
+fn uaDefaultValue(arena: Allocator, element: *Element, id: properties.Id, frame: *const Frame) ?[]const u8 {
+    const margin: bool, const side: usize = switch (id) {
+        .display => return getDefaultDisplay(element),
+        .color => return getDefaultColor(element),
+        .@"margin-top" => .{ true, 0 },
+        .@"margin-right" => .{ true, 1 },
+        .@"margin-bottom" => .{ true, 2 },
+        .@"margin-left" => .{ true, 3 },
+        .@"padding-top" => .{ false, 0 },
+        .@"padding-right" => .{ false, 1 },
+        .@"padding-bottom" => .{ false, 2 },
+        .@"padding-left" => .{ false, 3 },
+        else => return null,
+    };
+    const ua = StyleManager.uaEdges(element, frame) orelse return null;
+    const edge = if (margin) ua.margin[side] else ua.padding[side];
+    return switch (edge.unit) {
+        .px => if (edge.value == 0) null else arena.print("{d}px", .{edge.value}) catch null,
+        .em => arena.print("{d}em", .{edge.value}) catch null,
+        // A margin's; a padding's is 0
+        .auto => if (margin) "auto" else null,
         else => null,
     };
 }
@@ -1609,10 +1736,11 @@ fn getDefaultDisplay(element: *const Element) []const u8 {
         .dialog, .dd, .dir, .div, .dl, .dt, .fieldset, .figcaption, .figure,
         .footer, .form, .frame, .frameset, .h1, .h2, .h3, .h4, .h5, .h6, .header,
         .heading, .hgroup, .hr, .legend, .main, .menu, .nav, .ol, .optgroup,
-        .option, .p, .plaintext, .pre, .search, .section, .summary, .ul,
+        .option, .p, .plaintext, .pre, .search, .section, .ul,
         => "block",
         // zig fmt: on
         .li => "list-item",
+        .summary => if (isDetailsSummary(element)) "list-item" else "block",
         .button, .input, .marquee, .meter, .progress, .select, .textarea => "inline-block",
         .table => "table",
         .caption => "table-caption",
@@ -1669,14 +1797,11 @@ pub const JsApi = struct {
 
     pub const cssText = bridge.accessor(CSSStyleDeclaration.getCssText, CSSStyleDeclaration.setCssText, .{ .ce_reactions = true });
     pub const length = bridge.accessor(CSSStyleDeclaration.length, null, .{});
-    pub const item = bridge.function(_item, .{});
+    pub const item = bridge.function(CSSStyleDeclaration.item, .{});
 
-    fn _item(self: *const CSSStyleDeclaration, index: i32, frame: *Frame) []const u8 {
-        if (index < 0) {
-            return "";
-        }
-        return self.item(@intCast(index), frame);
-    }
+    // The indexed getter is on CSSStyleProperties: every instance is one, and
+    // V8 doesn't give a subclass its parent's interceptors.
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
 
     pub const getPropertyValue = bridge.function(CSSStyleDeclaration.getPropertyValue, .{});
     pub const getPropertyPriority = bridge.function(CSSStyleDeclaration.getPropertyPriority, .{});

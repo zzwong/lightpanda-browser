@@ -81,7 +81,7 @@ const ObserverInit = struct {
 };
 
 pub fn init(callback: js.Function.Global, options: ?ObserverInit, frame: *Frame) !*IntersectionObserver {
-    const arena = try frame.getArena(.small, "IntersectionObserver");
+    const arena = try frame.getArena("IntersectionObserver");
     errdefer arena.release();
 
     const opts = options orelse ObserverInit{};
@@ -419,8 +419,8 @@ fn intersect(a: Rect, b: Rect) ?Rect {
 fn viewportRect(frame: *Frame) Rect {
     const window = frame.window;
     return .{
-        .width = @floatFromInt(window.getInnerWidth(frame)),
-        .height = @floatFromInt(window.getInnerHeight(frame)),
+        .width = @floatFromInt(window.getInnerWidth()),
+        .height = @floatFromInt(window.getInnerHeight()),
     };
 }
 
@@ -475,7 +475,7 @@ fn checkIntersection(self: *IntersectionObserver, target: *Element, observation:
     }
     const first_check = observation.threshold_index == -1;
 
-    const arena = try frame.getArena(.tiny, "IntersectionObserverEntry");
+    const arena = try frame.getArena("IntersectionObserverEntry");
     errdefer arena.release();
 
     const entry = try arena.create(IntersectionObserverEntry);

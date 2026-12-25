@@ -126,7 +126,7 @@ pub fn scriptReturns(tool: BrowserTool) ?[]const u8 {
     // What `finalizeAction` appends to every action's status line.
     const page_state = ", then the resulting page's URL, HTTP status and title";
     return switch (tool) {
-        .goto => "A promise of the page object it was called on",
+        .goto => "A promise of the page object it was called on. `page.status` is the HTTP status of the document the page holds, `null` when it has none",
         .download => "`saved <bytes> bytes (<content type>) to <absolute path>`",
         .screenshot => "`Saved <width>x<height> PNG to <path>`. A script must pass `path`; without it the call throws `` pass `path`: this client cannot display an inline image ``",
         .evaluate => "A promise of the script's value as a string, JSON-encoded when it is an object or array. Empty when `save` is set or an async script returns nothing",
@@ -146,6 +146,8 @@ pub fn scriptReturns(tool: BrowserTool) ?[]const u8 {
         .waitForState => "`Page reached <state>.`",
         .callPageTool => "The tool's result as a string: the text of an MCP-style `content` array, otherwise the value as text, JSON-encoded when it is an object or array. When the tool navigates, a last line `(Navigated to <url>, HTTP <status>, title: <title>)` follows",
         .getCookies => "An array of cookie objects (`name`, `value`, `domain`, `path`, `expires`, `secure`, `httpOnly`, `sameSite`), empty when none match",
+        .setCookies => "A status line `Set <n> of <total> cookies.`, then a `Refused <name> for <domain>: <reason>` line for each cookie not set",
+        .getClipboard => "The text currently in the browser's clipboard, or empty string when nothing has been copied",
         .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getEnv, .popups, .pageTools => null,
     };
 }
@@ -156,7 +158,7 @@ pub fn takesPrompt(tool: BrowserTool) bool {
         .click, .fill, .hover, .selectOption, .setChecked, .extract, .evaluate => true,
         // A wait targets what is not on the page yet, so a prompt leaves the model nothing to pick from.
         .waitForSelector, .waitForScript, .waitForState => false,
-        .goto, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
+        .goto, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
     };
 }
 

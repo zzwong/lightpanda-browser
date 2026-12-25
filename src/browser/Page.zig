@@ -87,6 +87,10 @@ input_hover_target: ?*Element = null,
 // Shared across frames because a hovered child designates its containing iframe.
 hover_selector_observed: bool = false,
 
+// How each kind of style change was taken, reported when the page goes (see
+// Frame.change.report)
+style_changes: Frame.change.Tallies = .initFill(.{}),
+
 // Touch contact and tap state; see user_input.TouchInput.
 input_touch: @import("frame/user_input.zig").TouchInput = .{},
 
@@ -219,9 +223,12 @@ pub fn deinit(self: *Page) void {
 
 pub fn deinitFrames(self: *Page) void {
     log.log(.frame, self.log_context.max_level, "navigation done", .{ .url = self.frame.url });
+    Frame.change.report(&self.style_changes);
 
     for (self.closed_frames.items) |frame| {
+        const closed_id = frame._frame_id;
         frame.deinit();
+        self.session.removeNavigation(closed_id);
     }
     self.closed_frames = .empty;
 
@@ -253,12 +260,12 @@ pub fn recordJsError(self: *Page, err: anyerror) void {
     lp.metrics.js_errors.incr(if (err == error.JsException) .js_exception else .other);
 }
 
-pub fn getArena(self: *Page, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self.session.getArena(size_or_bucket, debug);
+pub fn getArena(self: *Page, debug: []const u8) !*lp.Arena {
+    return self.session.getArena(debug);
 }
 
-pub fn getPinnedArena(self: *Page, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self.session.getPinnedArena(size_or_bucket, debug);
+pub fn getPinnedArena(self: *Page, debug: []const u8) !*lp.Arena {
+    return self.session.getPinnedArena(debug);
 }
 
 pub fn getOrCreateOrigin(self: *Page, key_: ?[]const u8) !*js.Origin {

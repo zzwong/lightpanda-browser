@@ -33,7 +33,7 @@ const DocumentRegistry = @import("DocumentRegistry.zig");
 const Selector = @import("webapi/selector/Selector.zig");
 
 const log = lp.log;
-const ArenaPool = App.ArenaPool;
+const ArenaFactory = App.ArenaFactory;
 const Allocator = std.mem.Allocator;
 
 // Browser is an instance of the browser.
@@ -45,7 +45,7 @@ env: js.Env,
 app: *App,
 session: ?Session,
 allocator: Allocator,
-arena_pool: *ArenaPool,
+arena_factory: *ArenaFactory,
 http_client: HttpClient,
 
 // Shared across pages, survives navigation. See Selector.Cache.
@@ -132,7 +132,7 @@ pub fn init(self: *Browser, app: *App, opts: InitOpts) !void {
         .page_pool = .empty,
         .documents = .init(allocator),
         .allocator = allocator,
-        .arena_pool = &app.arena_pool,
+        .arena_factory = &app.arena_factory,
         .http_client = undefined,
         .fc_identity_pool = .empty,
         .selector_cache = .init(allocator),
@@ -171,7 +171,6 @@ pub fn deinit(self: *Browser) void {
     self.documents.deinit();
     self.http_client.deinit();
     if (self.renderer) |r| r.deinit();
-    allocator.free(self.clipboard);
     self.selector_cache.deinit();
 }
 
@@ -203,6 +202,11 @@ pub fn setClipboard(self: *Browser, text: []const u8) !void {
     const copy = try self.allocator.dupe(u8, text);
     self.allocator.free(self.clipboard);
     self.clipboard = copy;
+}
+
+pub fn clearClipboard(self: *Browser) void {
+    self.allocator.free(self.clipboard);
+    self.clipboard = "";
 }
 
 // The viewport every consumer should read: the runtime override if set,
@@ -257,6 +261,7 @@ pub fn closeSession(self: *Browser) void {
         self.session = null;
         self.viewport_override = null;
     }
+    self.clearClipboard();
     self.clearTimezoneOverride();
     self.flushArenaMemory();
 }

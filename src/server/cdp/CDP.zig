@@ -111,6 +111,8 @@ notification_depth: u32 = 0,
 
 // Files handed out as IO stream handles (Page.printToPDF ReturnAsStream).
 streams: @import("domains/io.zig").Streams,
+// A browser session's own Fetch.enable
+browser_fetch: @import("domains/fetch.zig").BrowserFetch,
 
 pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void {
     const allocator = app.allocator;
@@ -127,6 +129,7 @@ pub fn init(self: *CDP, app: *App, socket: posix.socket_t, inbox: *Inbox) !void 
             .notification_arena = std.heap.ArenaAllocator.init(allocator),
             .browser_session_arena = std.heap.ArenaAllocator.init(allocator),
             .streams = .{ .allocator = allocator },
+            .browser_fetch = .{ .intercept_state = try .init(allocator) },
         };
     }
 
@@ -152,6 +155,7 @@ pub fn deinit(self: *CDP) void {
     self.guests.clearAndFree(self.allocator);
     self.browser.deinit();
     self.notification_arena.deinit();
+    self.browser_fetch.deinit();
     self.browser_sessions.deinit(self.allocator);
     self.browser_session_arena.deinit();
     self.streams.deinit();
@@ -428,6 +432,10 @@ fn dispatchCommand(command: *Command, method: []const u8) !void {
             asUint(u72, "Inspector") => return @import("domains/inspector.zig").processMessage(command),
             else => {},
         },
+        10 => switch (@as(u80, @bitCast(domain[0..10].*))) {
+            asUint(u80, "DOMStorage") => return @import("domains/dom_storage.zig").processMessage(command),
+            else => {},
+        },
         11 => switch (@as(u88, @bitCast(domain[0..11].*))) {
             asUint(u88, "Performance") => return @import("domains/performance.zig").processMessage(command),
             else => {},
@@ -550,6 +558,8 @@ pub fn disposeContext(self: *CDP, bc: *BrowserContext) void {
         }
     }
     bc.active = false;
+    self.browser_fetch.contextClosing(bc);
+    if (self.browser_contexts.items.len == 0) self.browser.clearClipboard();
 }
 
 fn reapContexts(self: *CDP) void {
@@ -734,6 +744,7 @@ pub const BrowserContext = struct {
 
         try notification.register(.frame_remove, self, onFrameRemove);
         try notification.register(.frame_created, self, onFrameCreated);
+        try notification.register(.popup_opened, self, onPopupOpened);
         try notification.register(.frame_navigate, self, onFrameNavigate);
         try notification.register(.frame_navigated, self, onFrameNavigated);
         try notification.register(.frame_navigated_within_document, self, onFrameNavigatedWithinDocument);
@@ -743,7 +754,10 @@ pub const BrowserContext = struct {
         try notification.register(.frame_destroyed, self, onFrameDestroyed);
         try notification.register(.frame_dom_content_loaded, self, onFrameDOMContentLoaded);
         try notification.register(.frame_loaded, self, onFrameLoaded);
+        try notification.register(.file_chooser_opening, self, onFileChooserOpening);
         try notification.register(.javascript_dialog_opening, self, onJavascriptDialogOpening);
+        try notification.register(.javascript_dialog_closed, self, onJavascriptDialogClosed);
+        try cdp.browser_fetch.register(self);
     }
 
     pub fn deinit(self: *BrowserContext) void {
@@ -839,17 +853,30 @@ pub const BrowserContext = struct {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const target = self.findTargetByRootFrameId(event.frame_id) orelse return;
         @import("domains/page.zig").frameRemove(target);
-        if (event.closing and target.target_id == null and !target.closing) {
-            // A popup's target, never reported (see onFrameCreated): nothing
-            // else would free it. A reported one is freed by closeTarget.
-            self.removeTarget(target);
+        if (event.closing and !target.closing) {
+            // Closed by its page's script (window.close), or with its opener:
+            // not through closeTarget, which would free it.
+            defer self.removeTarget(target);
+            try target.destroyed();
         }
+    }
+
+    fn onPopupOpened(ctx: *anyopaque, event: *const Notification.PopupOpened) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.findTargetByRootFrameId(event.popup._frame_id) orelse return;
+        const toFrameId = @import("id.zig").toFrameId;
+        target.target_id = toFrameId(event.popup._frame_id);
+        if (self.targetForFrame(event.opener._frame_id)) |opener| {
+            target.opener_id = opener.target_id;
+        }
+        target.opener_frame_id = toFrameId(event.opener._frame_id);
+        return @import("domains/target.zig").popupOpened(target);
     }
 
     // A new top-level Page, or the replacement of one after a root
     // navigation (same frame id). A new page binds the target created for
-    // it (Target.createTarget) or, created another way, gets its own,
-    // reported on Target.setAutoAttach.
+    // it (Target.createTarget) or, created another way, gets its own:
+    // reported when it's a popup (onPopupOpened), else on Target.setAutoAttach.
     fn onFrameCreated(ctx: *anyopaque, frame: *Frame) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const target = self.findTargetByRootFrameId(frame._frame_id) orelse blk: {
@@ -920,10 +947,22 @@ pub const BrowserContext = struct {
         return @import("domains/page.zig").frameLoaded(target, msg);
     }
 
+    fn onFileChooserOpening(ctx: *anyopaque, msg: *const Notification.FileChooserOpening) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").fileChooserOpening(target, msg);
+    }
+
     fn onJavascriptDialogOpening(ctx: *anyopaque, msg: *const Notification.JavascriptDialogOpening) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const target = self.targetForFrame(msg.frame_id) orelse return;
         return @import("domains/page.zig").javascriptDialogOpening(target, msg);
+    }
+
+    fn onJavascriptDialogClosed(ctx: *anyopaque, msg: *const Notification.JavascriptDialogClosed) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").javascriptDialogClosed(target, msg);
     }
 
     // Registers for the download notifications dispatched by Frame when a
@@ -1044,15 +1083,15 @@ pub const BrowserContext = struct {
     }
 
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
-        if (self.download_session_id) |download_session_id| {
-            if (std.mem.eql(u8, download_session_id, attached.id)) {
-                // Like Chrome, the download behavior goes away with the
-                // session that set it.
-                self.download_session_id = null;
-                self.session.download_behavior = .deny;
-                self.session.download_events_enabled = false;
-                self.downloadEventsDisable();
-            }
+        // A page session can set download behavior on a different context.
+        // Clear every reference before the session's id goes away.
+        for (self.cdp.browser_contexts.items) |bc| {
+            const id = bc.download_session_id orelse continue;
+            if (!std.mem.eql(u8, id, attached.id)) continue;
+            bc.download_session_id = null;
+            bc.session.download_behavior = .deny;
+            bc.session.download_events_enabled = false;
+            bc.downloadEventsDisable();
         }
         self.notification.unregisterAll(attached);
         attached.inspector_session.deinit();
@@ -1129,7 +1168,6 @@ pub const IsolatedWorld = struct {
         // call depth returns to 0, which would free the data of another frame's
         // in-flight call if they shared one.
         call_arena: *lp.Arena,
-        local_arena: *lp.Arena,
     };
 
     pub fn deinit(self: *IsolatedWorld) void {
@@ -1165,17 +1203,13 @@ pub const IsolatedWorld = struct {
         lp.assert(self.contextFor(frame) == null, "IsolatedWorld.createContext duplicate", .{ .frame_id = frame._frame_id });
 
         const browser = self.browser;
-        const call_arena = try browser.arena_pool.acquire(.tiny, "IsolatedWorld.call_arena");
+        const call_arena = try browser.arena_factory.acquire("IsolatedWorld.call_arena");
         errdefer call_arena.release();
-
-        const local_arena = try browser.arena_pool.acquire(.tiny, "IsolatedWorld.local_arena");
-        errdefer local_arena.release();
 
         const ctx = try browser.env.createContext(frame, .{
             .identity = &self.identity,
             .identity_arena = self.arena.allocator(),
             .call_arena = call_arena.allocator(),
-            .local_arena = local_arena.allocator(),
             .debug_name = "IsolatedContext",
             .main_world = frame.main_js,
         });
@@ -1186,7 +1220,6 @@ pub const IsolatedWorld = struct {
             .frame = frame,
             .context = ctx,
             .call_arena = call_arena,
-            .local_arena = local_arena,
         });
         return ctx;
     }
@@ -1215,7 +1248,6 @@ pub const IsolatedWorld = struct {
     fn destroyFrameContext(self: *IsolatedWorld, fc: FrameContext) void {
         self.browser.env.destroyContext(fc.context);
         fc.call_arena.release();
-        fc.local_arena.release();
     }
 };
 
@@ -1530,7 +1562,7 @@ test "cdp: disconnect latches so the worker keeps exiting" {
     // worker's inbox — the dropLink(notify=true) path used on peer EOF and,
     // since #2510, on shutdown via shutdownLinks.
     {
-        const arena = try client.arena_pool.acquire(.tiny, "test disconnect");
+        const arena = try client.arena_factory.acquire("test disconnect");
         ctx.inbox.push(arena, .{ .disconnect = null });
     }
 
@@ -1574,7 +1606,7 @@ test "cdp: syncRequest short-circuits after disconnect" {
 
     // Latch disconnected via a drained disconnect (as above).
     {
-        const arena = try client.arena_pool.acquire(.tiny, "test disconnect");
+        const arena = try client.arena_factory.acquire("test disconnect");
         ctx.inbox.push(arena, .{ .disconnect = null });
     }
     try testing.expectError(error.ClientDisconnected, client.tick(0));

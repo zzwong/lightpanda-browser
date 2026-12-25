@@ -23,6 +23,7 @@ const lp = @import("lightpanda");
 
 const Node = @import("../../browser/webapi/Node.zig");
 const Selector = @import("../../browser/webapi/selector/Selector.zig");
+const Robots = @import("../../network/Robots.zig");
 
 const BiDi = @import("BiDi.zig");
 const remote_value = @import("remote_value.zig");
@@ -32,13 +33,28 @@ pub fn processMessage(cmd: *BiDi.Command, action: []const u8) !void {
     const command = std.meta.stringToEnum(enum {
         dump,
         getSemanticTree,
+        getNodeDetails,
+        getStructuredData,
         handleUserPrompt,
     }, action) orelse return error.UnknownCommand;
 
     switch (command) {
         .dump => return dump(cmd),
         .getSemanticTree => return getSemanticTree(cmd),
+        .getNodeDetails => return getNodeDetails(cmd),
+        .getStructuredData => return getStructuredData(cmd),
         .handleUserPrompt => return handleUserPrompt(cmd),
+    }
+}
+
+// The "lp:network" module.
+pub fn processNetworkMessage(cmd: *BiDi.Command, action: []const u8) !void {
+    const command = std.meta.stringToEnum(enum {
+        getContentSignal,
+    }, action) orelse return error.UnknownCommand;
+
+    switch (command) {
+        .getContentSignal => return getContentSignal(cmd),
     }
 }
 
@@ -181,12 +197,86 @@ fn getSemanticTree(cmd: *BiDi.Command) !void {
             // The tree is walked while the reply is serialized. Nothing went
             // out on failure: the message is serialized in full before it's
             // sent.
-            cmd.sendResult(.{ .semanticTree = st }) catch |err| {
-                lp.log.err(.bidi, "semantic tree failed", .{ .err = err });
-                return cmd.sendError("unknown error", @errorName(err));
-            };
+            return cmd.sendResult(.{ .semanticTree = st });
         },
     }
+}
+
+// The BiDi version of CDP's LP.getNodeDetails: one node's tag, role, name,
+// value, a CSS selector that finds it, and more.
+//
+// The node is `node` (a SharedReference), else the first match of `selector`.
+// The reply's backendNodeId is the node's sharedId, as a number.
+fn getNodeDetails(cmd: *BiDi.Command) !void {
+    const p = try cmd.params(struct {
+        context: []const u8,
+        selector: ?[]const u8 = null,
+        node: ?NodeRef = null,
+    });
+    if (p.node == null and p.selector == null) {
+        return cmd.sendError("invalid argument", "node or selector is required");
+    }
+
+    _ = (try browsing_context.requireContext(cmd, p.context)) orelse return;
+
+    const bidi = cmd.bidi;
+    const top = bidi.user_context.session.currentFrame() orelse {
+        return cmd.sendError("no such frame", "no frame");
+    };
+    const node = (try resolveRoot(cmd, p.node, p.selector, top)) orelse return;
+
+    const st = lp.SemanticTree.init(cmd.arena, node, .{ .persisted = &bidi.node_registry }, top, .{}) catch {
+        // A document without a frame has no styles or layout to describe.
+        return cmd.sendError("no such node", "node is not in a frame");
+    };
+    const details = try st.nodeDetails();
+    return cmd.sendResult(.{ .nodeDetails = details });
+}
+
+// The BiDi version of CDP's LP.getStructuredData: the top document's JSON-LD,
+// OpenGraph, Twitter Card, meta, links and microdata.
+fn getStructuredData(cmd: *BiDi.Command) !void {
+    const p = try cmd.params(struct {
+        context: []const u8,
+    });
+
+    _ = (try browsing_context.requireContext(cmd, p.context)) orelse return;
+
+    const top = cmd.bidi.user_context.session.currentFrame() orelse {
+        return cmd.sendError("no such frame", "no frame");
+    };
+    const data = try lp.structured_data.collectStructuredData(top.document.asNode(), cmd.arena, top);
+    return cmd.sendResult(.{ .structuredData = data });
+}
+
+// The BiDi version of CDP's LP.getContentSignal: the advisory `Content-Signal`
+// robots.txt preferences for `url`'s host (https://contentsignals.org).
+//
+// It reads the robots store, which is shared by every context, so it takes a
+// URL rather than a context. `available` is false when no robots.txt was
+// fetched for the host. That is always the case unless robots are obeyed
+// (--obey-robots), because the robots layer is what fills the store.
+fn getContentSignal(cmd: *BiDi.Command) !void {
+    const p = try cmd.params(struct {
+        url: [:0]const u8,
+    });
+
+    const url = lp.URL.resolve(cmd.arena, "", p.url, .{}) catch {
+        return cmd.sendError("invalid argument", "invalid url");
+    };
+
+    const robots_url = lp.URL.getRobotsUrl(cmd.arena, url) catch {
+        // only http and https URLs have an origin, so a robots.txt
+        return cmd.sendError("invalid argument", "url has no http or https origin");
+    };
+
+    const network = cmd.bidi.browser.http_client.network;
+    const signals = try network.robot_store.getContentSignals(cmd.arena, robots_url);
+    const empty: []const Robots.ContentSignal = &.{};
+    return cmd.sendResult(.{
+        .available = signals != null,
+        .contentSignals = signals orelse empty,
+    });
 }
 
 // The BiDi version of CDP's LP.handleJavaScriptDialog.
@@ -462,6 +552,115 @@ test "bidi.lp: getSemanticTree errors" {
     const frameless_id = try sharedId(&ctx, 6);
     try ctx.processMessage(.{ .id = 7, .method = "lp:browsingContext.getSemanticTree", .params = .{ .context = context_id, .node = .{ .sharedId = frameless_id } } });
     try ctx.expectSentError("no such node", "node is not in a frame", .{ .id = 7 });
+}
+
+test "bidi.lp: getNodeDetails" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const context_id = try ctx.createContext(.{ .url = "cdp/semantic_tree_iframe.html" });
+
+    // By selector.
+    try ctx.processMessage(.{ .id = 1, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .selector = "input" } });
+    var details = try nodeDetails(&ctx, 1);
+    try testing.expectEqual("input", details.get("tagName").?.string);
+    try testing.expectEqual("parent-label", details.get("name").?.string);
+    try testing.expectEqual("parent-option", details.get("options").?.array.items[0].object.get("value").?.string);
+    try testing.expect(details.get("selector") != null);
+    const backend_id = details.get("backendNodeId").?.integer;
+
+    // By the sharedId the semantic tree gives: the same node, the same id.
+    try ctx.processMessage(.{ .id = 2, .method = "lp:browsingContext.getSemanticTree", .params = .{ .context = context_id } });
+    const input_id = findNodeId(try semanticTree(&ctx, 2), "input") orelse return error.InputNotFound;
+    try ctx.processMessage(.{ .id = 3, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .node = .{ .sharedId = input_id } } });
+    details = try nodeDetails(&ctx, 3);
+    try testing.expectEqual("input", details.get("tagName").?.string);
+    try testing.expectEqual(backend_id, details.get("backendNodeId").?.integer);
+    try testing.expectEqual(try std.fmt.parseInt(i64, input_id, 10), backend_id);
+
+    // A node in a child frame reads its labels and datalists from its own
+    // document: the parent reuses every id.
+    try ctx.processMessage(.{ .id = 4, .method = "script.evaluate", .params = .{ .expression = "document.querySelector('iframe').contentDocument.querySelector('input')", .target = .{ .context = context_id }, .awaitPromise = false } });
+    const child_id = try sharedId(&ctx, 4);
+    try ctx.processMessage(.{ .id = 5, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .node = .{ .sharedId = child_id } } });
+    details = try nodeDetails(&ctx, 5);
+    try testing.expectEqual("child-label", details.get("name").?.string);
+    try testing.expectEqual("child-option", details.get("options").?.array.items[0].object.get("value").?.string);
+}
+
+test "bidi.lp: getNodeDetails errors" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const context_id = try ctx.createContext(.{ .url = "cdp/semantic_tree_iframe.html" });
+
+    try ctx.processMessage(.{ .id = 1, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = "nope", .selector = "input" } });
+    try ctx.expectSentError("no such frame", null, .{ .id = 1 });
+    try ctx.processMessage(.{ .id = 2, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id } });
+    try ctx.expectSentError("invalid argument", null, .{ .id = 2 });
+    try ctx.processMessage(.{ .id = 3, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .node = .{ .sharedId = "999" } } });
+    try ctx.expectSentError("no such node", null, .{ .id = 3 });
+    try ctx.processMessage(.{ .id = 4, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .selector = "[[" } });
+    try ctx.expectSentError("invalid selector", null, .{ .id = 4 });
+    try ctx.processMessage(.{ .id = 5, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .selector = "#nope" } });
+    try ctx.expectSentError("no such element", null, .{ .id = 5 });
+
+    // A document without a frame has no styles or layout to describe.
+    try ctx.processMessage(.{ .id = 6, .method = "script.evaluate", .params = .{ .expression = "document.implementation.createHTMLDocument('x').body", .target = .{ .context = context_id }, .awaitPromise = false } });
+    const frameless_id = try sharedId(&ctx, 6);
+    try ctx.processMessage(.{ .id = 7, .method = "lp:browsingContext.getNodeDetails", .params = .{ .context = context_id, .node = .{ .sharedId = frameless_id } } });
+    try ctx.expectSentError("no such node", "node is not in a frame", .{ .id = 7 });
+}
+
+test "bidi.lp: getStructuredData" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const context_id = try ctx.createContext(.{ .url = "structured_data.html" });
+
+    try ctx.processMessage(.{ .id = 1, .method = "lp:browsingContext.getStructuredData", .params = .{ .context = context_id } });
+    try ctx.expectSentResult(.{ .structuredData = .{
+        .jsonLd = &.{"{\"@type\":\"Product\",\"name\":\"Blue Kettle\"}"},
+        .microdata = &.{.{
+            .type = &.{"https://schema.org/Product"},
+            .properties = .{
+                .name = &.{"Blue Kettle"},
+                .image = &.{"http://127.0.0.1:9582/img/kettle.jpg"},
+                .price = &.{"25"},
+            },
+        }},
+        .openGraph = .{ .type = "product" },
+        .links = .{ .canonical = "http://127.0.0.1:9582/products/blue-kettle" },
+    } }, .{ .id = 1 });
+
+    try ctx.processMessage(.{ .id = 2, .method = "lp:browsingContext.getStructuredData", .params = .{ .context = "nope" } });
+    try ctx.expectSentError("no such frame", null, .{ .id = 2 });
+}
+
+test "bidi.lp: getContentSignal" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    try ctx.startSession();
+
+    // No robots.txt was fetched for the host: reported absent, not an error.
+    try ctx.processMessage(.{ .id = 1, .method = "lp:network.getContentSignal", .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/structured_data.html" } });
+    try ctx.expectSentResult(.{ .available = false, .contentSignals = &.{} }, .{ .id = 1 });
+
+    // No http or https origin, so no robots.txt.
+    try ctx.processMessage(.{ .id = 2, .method = "lp:network.getContentSignal", .params = .{ .url = "about:blank" } });
+    try ctx.expectSentError("invalid argument", "url has no http or https origin", .{ .id = 2 });
+
+    try ctx.processMessage(.{ .id = 3, .method = "lp:network.getContentSignal", .params = .{} });
+    try ctx.expectSentError("invalid argument", null, .{ .id = 3 });
+    try ctx.processMessage(.{ .id = 4, .method = "lp:network.nope", .params = .{} });
+    try ctx.expectSentError("unknown command", null, .{ .id = 4 });
+}
+
+fn nodeDetails(ctx: *testing.TestContext, id: i64) !std.json.ObjectMap {
+    try ctx.expectSent(.{ .type = "success", .id = id });
+    for (ctx.received.items) |msg| {
+        const got = msg.object.get("id") orelse continue;
+        if (got != .integer or got.integer != id) continue;
+        return msg.object.get("result").?.object.get("nodeDetails").?.object;
+    }
+    return error.MessageNotFound;
 }
 
 fn semanticTree(ctx: *testing.TestContext, id: i64) !std.json.Value {

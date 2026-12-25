@@ -408,6 +408,7 @@ fn dispatch(self: *BiDi, json: []const u8, input_: ?InputMessage) anyerror!void 
         // module name that contains a single colon ":" character.
         // https://www.w3.org/TR/webdriver-bidi/#protocol-modules
         @"lp:browsingContext",
+        @"lp:network",
     }, method[0..i]) orelse return unknownCommand(&cmd, method);
 
     // Only the session module is reachable without a session (it's what
@@ -427,12 +428,13 @@ fn dispatch(self: *BiDi, json: []const u8, input_: ?InputMessage) anyerror!void 
         .emulation => @import("emulation.zig").processMessage(&cmd, action),
         .network => @import("network.zig").processMessage(&cmd, action),
         .@"lp:browsingContext" => @import("lp.zig").processMessage(&cmd, action),
+        .@"lp:network" => @import("lp.zig").processNetworkMessage(&cmd, action),
     };
     result catch |err| {
         if (err == error.UnknownCommand and cmd.answered == false) {
             return unknownCommand(&cmd, method);
         }
-        cmd.failed(err);
+        cmd.failed(method, err);
     };
 }
 
@@ -475,7 +477,7 @@ pub fn onHttpCommand(self: *BiDi, command: http_command.Command) void {
         .input = .{ .http = command },
     };
     http_command.process(&cmd) catch |err| {
-        cmd.failed(err);
+        cmd.failed(@tagName(command), err);
     };
 }
 
@@ -558,15 +560,15 @@ pub const Command = struct {
         return self.bidi.sendEvent(method, p);
     }
 
-    fn failed(self: *Command, err: anyerror) void {
+    fn failed(self: *Command, name: []const u8, err: anyerror) void {
         if (self.answered) {
             if (err != error.InvalidParams) {
                 // params answers its own error.InvalidParams
-                lp.log.warn(.bidi, "command failed after answering", .{ .err = err, .reply = self.reply() });
+                lp.log.warn(.bidi, "command failed after answering", .{ .command = name, .err = err });
             }
             return;
         }
-        lp.log.err(.bidi, "command failed", .{ .err = err, .reply = self.reply() });
+        lp.log.err(.bidi, "command failed", .{ .command = name, .err = err });
         self.sendError("unknown error", @errorName(err)) catch {};
     }
 };
@@ -636,7 +638,7 @@ fn respondHTTPStatus(self: *BiDi, status: std.http.Status, value: anytype) !void
         .http => |worker| worker,
         .bidi_only => return, // an .http reply only comes from onHttpCommand, which checks
     };
-    const arena = try self.app.arena_pool.acquire(.small, "http response");
+    const arena = try self.app.arena_factory.acquire("http response");
     errdefer arena.release();
     const bytes = try http.webDriverResponse(arena, status, value);
     worker.respond(.{ .arena = arena, .bytes = bytes });

@@ -39,8 +39,8 @@ const Cache = @This();
 _origin: *Store.Origin,
 _bucket: *Store.Bucket,
 
-const QueryOptions = struct {
-    ignoreMethod: bool = false, // TODO
+pub const QueryOptions = struct {
+    ignoreMethod: bool = false,
     ignoreSearch: bool = false,
     ignoreVary: bool = false, // TODO
 };
@@ -51,15 +51,15 @@ pub fn init(origin: *Store.Origin, bucket: *Store.Bucket, exec: *const Execution
 
 fn match(self: *Cache, input: Request.Input, opts_: ?QueryOptions, exec: *const Execution) !js.Promise {
     const opts = opts_ orelse QueryOptions{};
-    return matchIn(&.{self._bucket}, input, opts.ignoreSearch, exec);
+    return matchIn(&.{self._bucket}, input, opts, exec);
 }
 
-pub fn matchIn(buckets: []const *Store.Bucket, input: Request.Input, ignore_search: bool, exec: *const Execution) !js.Promise {
+pub fn matchIn(buckets: []const *Store.Bucket, input: Request.Input, opts: QueryOptions, exec: *const Execution) !js.Promise {
     const local = exec.js.local.?;
     const key = try Key.init(input, exec);
-    if (key.method == .GET) {
+    if (key.method == .GET or opts.ignoreMethod) {
         for (buckets) |bucket| {
-            const entry = bucket.match(key.url, ignore_search) orelse continue;
+            const entry = bucket.match(key.url, opts.ignoreSearch) orelse continue;
             const response = try toResponse(entry, exec);
             response.acquireRef();
             defer response.releaseRef(exec.page.group); // safely transfered to v8, release
@@ -94,7 +94,7 @@ fn delete(self: *Cache, input: Request.Input, opts_: ?QueryOptions, exec: *const
     const opts = opts_ orelse QueryOptions{};
     const key = try Key.init(input, exec);
     var deleted = false;
-    if (key.method == .GET) {
+    if (key.method == .GET or opts.ignoreMethod) {
         deleted = self._bucket.delete(key.url, opts.ignoreSearch);
     }
     return exec.js.local.?.resolvePromise(deleted);
@@ -179,7 +179,7 @@ const Batch = struct {
     };
 
     fn init(cache: *const Cache, resolver: js.PromiseResolver.Global, requests: []const *Request, exec: *const Execution) !*Batch {
-        const arena = try exec.getArena(.small, "Cache.addAll");
+        const arena = try exec.getArena("Cache.addAll");
         errdefer arena.release();
 
         const self = try arena.create(Batch);
@@ -338,7 +338,7 @@ fn toEntry(allocator: Allocator, url: []const u8, response: *const Response, bod
 }
 
 fn toResponse(entry: *const Store.Entry, exec: *const Execution) !*Response {
-    const arena = try exec.getPinnedArena(entry.body.len + entry.response_url.len + 256, "Cache.match");
+    const arena = try exec.getPinnedArena("Cache.match");
     errdefer arena.release();
 
     const response = try arena.create(Response);

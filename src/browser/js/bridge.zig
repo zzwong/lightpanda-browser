@@ -73,6 +73,10 @@ pub fn Builder(comptime T: type) type {
             return Iterator.init(T, func, opts);
         }
 
+        pub fn arrayIterator(comptime opts: ArrayIterator) ArrayIterator {
+            return opts;
+        }
+
         pub fn callable(comptime func: anytype, comptime opts: Callable.Opts) Callable {
             return Callable.init(T, func, opts);
         }
@@ -137,6 +141,7 @@ pub const Function = struct {
     noop: bool = false,
     wpt_only: bool = false,
     unforgeable: bool = false, // Web IDL [LegacyUnforgeable]
+    unscopable: bool = false, // Web IDL [Unscopable]
     js_name: ?[:0]const u8 = null,
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
@@ -149,6 +154,7 @@ pub const Function = struct {
             .static = opts.static,
             .wpt_only = opts.wpt_only,
             .unforgeable = opts.unforgeable,
+            .unscopable = opts.unscopable,
             .js_name = opts.js_name,
             .exposed = opts.exposed,
             .rejects_bad_receiver = reflect.returnsPromise(@TypeOf(func)),
@@ -208,6 +214,7 @@ pub const Accessor = struct {
     deletable: bool = true,
     wpt_only: bool = false,
     unforgeable: bool = false, // Web IDL [LegacyUnforgeable]
+    unscopable: bool = false, // Web IDL [Unscopable]
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
     getter: ?*const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void = null,
@@ -220,6 +227,7 @@ pub const Accessor = struct {
             .wpt_only = opts.wpt_only,
             .deletable = opts.deletable,
             .unforgeable = opts.unforgeable,
+            .unscopable = opts.unscopable,
             .exposed = opts.exposed,
         };
 
@@ -683,6 +691,13 @@ pub const Iterator = struct {
     }
 };
 
+// An interface with an indexed getter thatgets `Array.prototype`.values as its
+// Iff it's also `iterable<T>`, The `forEach`, `entries`, `keys` and `values` from
+// `iterable<T>.
+pub const ArrayIterator = struct {
+    iterable: bool,
+};
+
 const Callable = struct {
     func: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
 
@@ -705,6 +720,7 @@ pub const Property = struct {
     value: Value,
     template: bool,
     readonly: bool,
+    unscopable: bool, // Web IDL [Unscopable]
 
     const Value = union(enum) {
         null,
@@ -717,6 +733,7 @@ pub const Property = struct {
     const Opts = struct {
         template: bool,
         readonly: bool = true,
+        unscopable: bool = false,
     };
 
     fn init(value: Value, opts: Opts) Property {
@@ -724,6 +741,7 @@ pub const Property = struct {
             .value = value,
             .template = opts.template,
             .readonly = opts.readonly,
+            .unscopable = opts.unscopable,
         };
     }
 };
@@ -1204,6 +1222,8 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/svg/AnimatedEnumeration.zig"),
     @import("../webapi/svg/PreserveAspectRatio.zig"),
     @import("../webapi/svg/AnimatedPreserveAspectRatio.zig"),
+    @import("../webapi/svg/Rect.zig"),
+    @import("../webapi/svg/AnimatedRect.zig"),
     @import("../webapi/svg/PointList.zig"),
     @import("../webapi/svg/TransformList.zig"),
     @import("../webapi/svg/AnimatedTransformList.zig"),

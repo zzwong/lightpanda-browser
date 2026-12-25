@@ -38,6 +38,7 @@ const FontFaceSet = @import("css/FontFaceSet.zig");
 const CSSStyleSheet = @import("css/CSSStyleSheet.zig");
 const StyleSheetList = @import("css/StyleSheetList.zig");
 const AdoptedStyleSheets = @import("css/AdoptedStyleSheets.zig");
+const Animation = @import("animation/Animation.zig");
 const DocumentTimeline = @import("animation/DocumentTimeline.zig");
 
 const Node = @import("Node.zig");
@@ -87,6 +88,7 @@ _navigated_away: bool = false,
 // load event fires for this document mutes its later ones.
 _iframe_load_in_progress: bool = false,
 _mute_iframe_load: bool = false,
+_selectionchange_pending: bool = false,
 _current_script: ?*Element.Html.Script = null,
 _current_script_is_module: bool = false,
 _ids: IdMap,
@@ -95,6 +97,7 @@ _style_sheets: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
 _timeline: ?*DocumentTimeline = null,
+_animations: std.ArrayList(*Animation) = .empty,
 _script_created_parser: ?Parser.Streaming = null,
 _close_requested: bool = false,
 // an execCommand is running: a nested one is refused
@@ -118,17 +121,23 @@ _open_popovers: std.ArrayList(*Element) = .empty,
 // Ordered stack of dialogs opened with showModal(), topmost last. Stands in
 // for the top layer and the close watchers those dialogs establish.
 _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
+// Close watchers for open auto/hint popovers and modal dialogs, oldest first.
+// Escape closes the last one, so a popover shown over a dialog wins and the
+// other way around.
+_close_watchers: std.ArrayList(*Element) = .empty,
+// Popover light dismiss remembers the popover under the pointerdown so the
+// matching pointerup can close what was pressed outside of.
+_popover_pointerdown_target: ?*Element = null,
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
 // Incremented during custom element reactions when parsing. When > 0,
 // document.open/close/write/writeln must throw InvalidStateError.
 _throw_on_dynamic_markup_insertion_counter: u32 = 0,
+_ignore_destructive_writes_counter: u32 = 0,
+_current_script_parser_blocking: bool = false,
 
 pub fn deinit(self: *Document, group: *PageGroup) void {
     self._selection.releaseRef(group);
-    if (self._fonts) |f| {
-        f.releaseRef(group);
-    }
 }
 
 pub const Type = union(enum) {
@@ -474,8 +483,8 @@ pub fn getElementById(self: *Document, id: []const u8) ?*Element {
     return self._ids.get(self.asNode(), id);
 }
 
-pub fn getElementsByTagName(self: *Document, tag_name: []const u8, frame: *Frame) !Node.GetElementsByTagNameResult {
-    return self.asNode().getElementsByTagName(tag_name, frame);
+pub fn getElementsByTagName(self: *Document, tag_name: []const u8, frame: *Frame) !*collections.HTMLCollection {
+    return self.asNode().getTagNameCollection(tag_name, frame);
 }
 
 pub fn getElementsByTagNameNS(self: *Document, namespace: ?[]const u8, local_name: []const u8, frame: *Frame) !collections.NodeLive(.tag_name_ns) {
@@ -507,7 +516,8 @@ pub fn getDocumentElement(self: *Document) ?*Element {
 
 pub const Extent = struct { width: f64, height: f64 };
 
-/// The document's size. Height is body's content (see layout.contentHeight).
+/// The document's size. Height is where body's content ends (see
+/// layout.contentHeight).
 /// Width is the body's widest child. An inline size on body stretches both.
 /// A document without a frame has no size.
 pub fn extent(self: *Document) Extent {
@@ -525,18 +535,26 @@ pub fn extent(self: *Document) Extent {
     const html_body = if (self.is(HTMLDocument) != null) self.getBody() else null;
     if (html_body) |b| {
         const body = b.asElement();
-        const html_declared = if (self.getDocumentElement()) |html| style_manager.rootHeight(html) orelse 0 else 0;
-        size.height = @max(self.bodyHeight(body), html_declared);
-        size.width = style_manager.inlineSize(body, .width) orelse 0;
-        var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
-        while (children.next()) |node| {
-            const el = node.is(Element) orelse continue;
-            if (!style_manager.hasDisplayNone(el)) {
-                size.width = @max(size.width, el.getElementAxis(frame, .width).value);
+        const html_declared = if (self.getDocumentElement()) |html| @max(style_manager.rootHeight(html) orelse 0, style_manager.rootMinHeight(html)) else 0;
+        // A fixed body, like any fixed subtree, cannot extend the window's
+        // scroll range. positionedScrollExtent skips its subtree the same way.
+        const facts = style_manager.hitFacts(body);
+        if (facts.position == .fixed and !facts.contents) {
+            size.height = html_declared;
+        } else {
+            // From html's top: the margins above and below body count
+            size.height = @max(layout.bodyOffset(body, frame) + self.bodyHeight(body) + layout.bodyBottomMargin(body, frame), html_declared);
+            size.width = style_manager.inlineSize(body, .width) orelse 0;
+            var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
+            while (children.next()) |node| {
+                const el = node.is(Element) orelse continue;
+                if (!style_manager.hasDisplayNone(el)) {
+                    size.width = @max(size.width, el.getElementAxis(frame, .width).value);
+                }
             }
         }
     } else if (self.getDocumentElement()) |root| {
-        size.height = @max(layout.contentHeight(root, frame), style_manager.rootHeight(root) orelse 0);
+        size.height = @max(layout.contentHeight(root, frame), style_manager.rootHeight(root) orelse 0, style_manager.rootMinHeight(root));
     }
 
     // Whole pixels, like scroll offsets
@@ -551,8 +569,9 @@ pub fn extent(self: *Document) Extent {
 /// A declared height only grows it: positions laid out past it must still fit.
 pub fn bodyHeight(self: *Document, body: *Element) f64 {
     const frame = self._frame orelse return 0;
-    const declared = frame._style_manager.rootHeight(body) orelse 0;
-    return @ceil(@max(layout.contentHeight(body, frame), declared));
+    const style_manager = &frame._style_manager;
+    const declared = @max(style_manager.rootHeight(body) orelse 0, style_manager.rootMinHeight(body));
+    return @max(layout.contentHeight(body, frame), declared);
 }
 
 /// What the viewport scrolls over: the document, at least viewport-sized.
@@ -629,6 +648,31 @@ fn getImplementation(self: *Document, frame: *Frame) !*DOMImplementation {
     const impl = try frame._factory.create(DOMImplementation{ ._document = self });
     self._implementation = impl;
     return impl;
+}
+
+fn getAnimations(self: *Document, frame: *Frame) ![]*Animation {
+    return self.animationsIn(self.asNode(), true, frame);
+}
+
+// The running and paused animations that target `root` or, with `subtree`, a
+// node below it in the same tree (a shadow tree is a different one).
+pub fn animationsIn(self: *const Document, root: *const Node, subtree: bool, frame: *Frame) ![]*Animation {
+    if (self._animations.items.len == 0 or root.isConnected() == false) {
+        return &.{};
+    }
+
+    var result: std.ArrayList(*Animation) = .empty;
+    for (self._animations.items) |animation| {
+        switch (animation._playState) {
+            .running, .paused => {},
+            .idle, .finished => continue,
+        }
+        const target = animation._target.asNode();
+        if (target == root or (subtree and root.contains(target))) {
+            try result.append(frame.call_arena, animation);
+        }
+    }
+    return result.items;
 }
 
 pub fn getTimeline(self: *Document, frame: *Frame) !*DocumentTimeline {
@@ -906,7 +950,11 @@ fn getFonts(self: *Document, frame: *Frame) !*FontFaceSet {
         return fonts;
     }
     const fonts = try FontFaceSet.init(frame);
+    // Success path results `FontFaceSet` outliving its `Frame`; which is fine,
+    // we expect `PageGroup` to release it anyway.
     fonts.acquireRef();
+    errdefer fonts.releaseRef(self._page_group);
+    try self._page_group.trackFontFaceSet(fonts);
     self._fonts = fonts;
     return fonts;
 }
@@ -1077,6 +1125,11 @@ pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
 
 fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
     const owner = self.asNode().ownerFrame(frame) orelse return null;
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("hitTest", null, hitTestImpl, .{ self, viewport_x, viewport_y, ignore_x, frame });
+        }
+    }
     // The elements whose scroll moves their content, compared with each box
     // the walk opens. Null: too many to compare, each box is looked up.
     var scroller_buf: [layout.max_scrollers]layout.Scroller = undefined;
@@ -1193,7 +1246,7 @@ fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.
                 // Read for a hit only: most boxes the walk visits aren't
                 if (inside and HitLevel.clippedAt(levels.items, level, element, facts, .{ .x = x, .y = y, .ignore_x = ignore_x }, owner, frame) == false) {
                     const own = try HitLevel.stackingOf(frame.local_arena, levels.items, level, element, facts, style_manager);
-                    const order = own.order();
+                    const order = own.order(element, style_manager);
                     if (hit == null or order.covers(hit_order, owner)) {
                         hit = element;
                         hit_order = order;
@@ -1732,6 +1785,13 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
 
     if (self._active_parser_aborted or self._navigated_away) return;
 
+    const has_insertion_point = self._script_created_parser != null or
+        (self._current_script != null and self._current_script_parser_blocking and frame._load_state == .parsing);
+    if (!has_insertion_point and self._ignore_destructive_writes_counter > 0) {
+        log.debug(.dom, "document.write ignored", .{ .reason = "async or deferred external script" });
+        return;
+    }
+
     const html = blk: {
         var joined: std.ArrayList(u8) = .empty;
         for (text) |str| {
@@ -1801,7 +1861,7 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     frame._parse_mode = .document_write;
     defer frame._parse_mode = previous_parse_mode;
 
-    const arena = try frame.getArena(.medium, "Document.write");
+    const arena = try frame.getArena("Document.write");
     defer arena.release();
 
     var parser = Parser.init(arena.allocator(), fragment_node, frame, .{ .allow_declarative_shadow = true });
@@ -1892,6 +1952,8 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     self.setActiveElement(null, frame);
     self._open_popovers = .empty;
     self._modal_dialogs = .empty;
+    self._close_watchers = .empty;
+    self._popover_pointerdown_target = null;
     self._style_sheets = null;
     self._implementation = null;
     self._ready_state = .loading;
@@ -2426,6 +2488,7 @@ pub const JsApi = struct {
     pub const activeElement = bridge.accessor(Document.getActiveElement, null, .{});
     pub const styleSheets = bridge.accessor(Document.getStyleSheets, null, .{});
     pub const fonts = bridge.accessor(Document.getFonts, null, .{});
+    pub const getAnimations = bridge.function(Document.getAnimations, .{});
     pub const timeline = bridge.accessor(Document.getTimeline, null, .{});
     pub const modelContext = bridge.accessor(Document.getModelContext, null, .{});
     pub const contentType = bridge.accessor(Document.getContentType, null, .{});
@@ -2467,10 +2530,10 @@ pub const JsApi = struct {
     pub const getElementsByName = bridge.function(Document.getElementsByName, .{});
     pub const adoptNode = bridge.function(Document.adoptNode, .{ .ce_reactions = true });
     pub const importNode = bridge.function(Document.importNode, .{ .ce_reactions = true });
-    pub const append = bridge.function(Document.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true });
+    pub const append = bridge.function(Document.append, .{ .ce_reactions = true, .unscopable = true });
+    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true, .unscopable = true });
     pub const moveBefore = bridge.function(Document.moveBefore, .{ .ce_reactions = true });
-    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true });
+    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true, .unscopable = true });
     pub const elementFromPoint = bridge.function(Document.elementFromPoint, .{});
     pub const elementsFromPoint = bridge.function(Document.elementsFromPoint, .{});
     pub const write = bridge.function(Document.write, .{ .ce_reactions = true });
@@ -2534,7 +2597,7 @@ pub const JsApi = struct {
     }.defaultView, null, .{});
     pub const hasFocus = bridge.function(Document.hasFocus, .{});
     pub const fullscreenEnabled = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const fullscreen = bridge.property(false, .{ .template = false, .readonly = true });
+    pub const fullscreen = bridge.property(false, .{ .template = false, .readonly = true, .unscopable = true });
     pub const fullscreenElement = bridge.accessor(Document.getFullscreenElement, null, .{});
     pub const exitFullscreen = bridge.function(Document.exitFullscreen, .{});
     pub const execCommand = bridge.function(Document.execCommand, .{});

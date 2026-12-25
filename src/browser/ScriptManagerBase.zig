@@ -139,8 +139,8 @@ fn clearList(list: *std.DoublyLinkedList) void {
     }
 }
 
-fn acquireArena(self: *ScriptManagerBase, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self.owner.session().getArena(size_or_bucket, debug);
+fn acquireArena(self: *ScriptManagerBase, debug: []const u8) !*lp.Arena {
+    return self.owner.session().getArena(debug);
 }
 
 pub fn scriptList(self: *ScriptManagerBase, script: *const Script) *std.DoublyLinkedList {
@@ -189,7 +189,7 @@ pub fn preloadImport(self: *ScriptManagerBase, url: [:0]const u8, referrer: []co
     }
     errdefer _ = self.imported_modules.remove(url);
 
-    const arena = try self.acquireArena(.small, "SM.preloadImport");
+    const arena = try self.acquireArena("SM.preloadImport");
     errdefer arena.release();
 
     const script = try arena.create(Script);
@@ -297,7 +297,7 @@ pub fn takeModuleHint(self: *ScriptManagerBase, url: [:0]const u8) !?*Script {
 // A dummy script for a module whose fetch already failed, to trigger the
 // consumer's failure path (Script.eval fails on status == 0)
 fn failedScript(self: *ScriptManagerBase, url: [:0]const u8, extra: Script.Extra) !*Script {
-    const arena = try self.acquireArena(.tiny, "SM.failedScript");
+    const arena = try self.acquireArena("SM.failedScript");
     errdefer arena.release();
     const script = try arena.create(Script);
     script.* = .{
@@ -440,7 +440,7 @@ pub fn getAsyncImport(self: *ScriptManagerBase, url: [:0]const u8, cb: ImportAsy
         }
     }
 
-    const arena = try self.acquireArena(.small, "SM.getAsyncImport");
+    const arena = try self.acquireArena("SM.getAsyncImport");
     errdefer arena.release();
 
     const script = try arena.create(Script);
@@ -677,10 +677,8 @@ pub const Script = struct {
     url: []const u8,
     arena: *lp.Arena,
 
-    // Where `script_cache` lives, when it isn't `arena`. The double-arena lets
-    // us use a .small arena for the Script itself, and then a properly sized
-    // one for the cache bytes, when we know their size. This avoids
-    // eager-usage of our limited .large arena pool.
+    // A blocking fetch's response arena, adopted whole. It holds the body and
+    // the script cache.
     source_arena: ?*lp.Arena = null,
 
     // A module script's graph, from its first loadGraph.
@@ -805,15 +803,6 @@ pub const Script = struct {
         self.arena.release();
     }
 
-    // For what lives as long as the source (script cache, decoded text).
-    // Acquired on first use, sized for that first use.
-    fn sourceAllocator(self: *Script, size_hint: usize) !Allocator {
-        if (self.source_arena == null) {
-            self.source_arena = try self.manager.acquireArena(size_hint, "SM.source");
-        }
-        return self.source_arena.?.allocator();
-    }
-
     pub fn setContentType(self: *Script, content_type: ?[]const u8) void {
         const mime = Mime.parse(content_type orelse return) catch return;
         self.encoding = .forLabel(mime.explicitCharset());
@@ -837,7 +826,7 @@ pub const Script = struct {
         if (encoding.isUtf8() and !std.mem.startsWith(u8, bytes, "\xFE\xFF") and !std.mem.startsWith(u8, bytes, "\xFF\xFE")) {
             return bytes;
         }
-        return h5e.decodeToUtf8(try self.sourceAllocator(bytes.len), encoding.handle.?, bytes);
+        return h5e.decodeToUtf8(self.arena.allocator(), encoding.handle.?, bytes);
     }
 
     pub fn startCallback(transfer: *HttpClient.Transfer) !void {
@@ -884,8 +873,9 @@ pub const Script = struct {
         lp.assert(self.source.remote.items().len == 0, "ScriptManagerBase.Header buffer", .{ .len = self.source.remote.items().len });
 
         if (transfer.script_cache) |sc| {
-            // A redirect re-runs this callback; it reuses the arena.
-            const allocator = try self.sourceAllocator(sc.key.len + if (sc.bytes) |b| b.len else 0);
+            // A redirect re-runs this callback. The earlier copy stays in the
+            // arena until the script is freed.
+            const allocator = self.arena.allocator();
             self.script_cache = .{
                 .key = try allocator.dupe(u8, sc.key),
                 .bytes = if (sc.bytes) |b| try allocator.dupe(u8, b) else null,
@@ -1047,9 +1037,15 @@ pub const Script = struct {
         const previous_is_module = document._current_script_is_module;
         document._current_script = fe.script_element;
         document._current_script_is_module = fe.kind == .module;
+        const external = self.source == .remote or fe.kind == .module;
+        if (external) document._ignore_destructive_writes_counter += 1;
+        const previous_blocking = document._current_script_parser_blocking;
+        document._current_script_parser_blocking = fe.mode == .normal;
         defer {
             document._current_script = previous_script;
             document._current_script_is_module = previous_is_module;
+            if (external) document._ignore_destructive_writes_counter -= 1;
+            document._current_script_parser_blocking = previous_blocking;
         }
 
         // inline scripts aren't cached. remote ones are.
@@ -1146,7 +1142,7 @@ pub const Script = struct {
         lp.metrics.script_errors.incr();
 
         if (try_catch.thrown()) |thrown| {
-            frame.window.reportException(thrown, frame) catch |err| {
+            frame.window.reportException(thrown) catch |err| {
                 log.debug(.js, "eval script report error", .{ .url = url, .err = err });
             };
         }
@@ -1326,7 +1322,7 @@ test "ScriptManagerBase: shutdownCallback fails a .loading module" {
     // Build a `.loading` import entry directly (mirroring preloadImport) so the
     // test doesn't depend on the network. The orphaned Script is reaped by
     // reset()'s clearList over async_scripts.
-    const arena = try sm.acquireArena(.large, "test.shutdown");
+    const arena = try sm.acquireArena("test.shutdown");
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,
@@ -1404,7 +1400,7 @@ test "ScriptManagerBase: waitForImport stops when teardown is pending" {
     const client = sm.client;
     const url: [:0]const u8 = "http://127.0.0.1:9582/pending-module.js";
 
-    const arena = try sm.acquireArena(.large, "test.pending_teardown");
+    const arena = try sm.acquireArena("test.pending_teardown");
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,
@@ -1424,7 +1420,7 @@ test "ScriptManagerBase: waitForImport stops when teardown is pending" {
     client.test_inbox = &inbox;
     defer client.test_inbox = null;
 
-    const message_arena = try client.arena_pool.acquire(.tiny, "test teardown message");
+    const message_arena = try client.arena_factory.acquire("test teardown message");
     // the teardown check reads only whether it's a guest's
     var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
     link.guest = false;
@@ -1448,7 +1444,7 @@ test "ScriptManagerBase: evaluate drops a ready async module when termination is
     // doneCallback moved it there and this tick's drain is about to evaluate
     // it. Classic scripts are already refused by js.Script.run; modules go
     // through Module.evaluate, which has no gate of its own.
-    const arena = try sm.acquireArena(.small, "test.terminated_async");
+    const arena = try sm.acquireArena("test.terminated_async");
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,

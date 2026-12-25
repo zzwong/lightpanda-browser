@@ -203,7 +203,7 @@ fn positionalOptional(s: *const Schema, p: []const u8) bool {
 fn note(tool: browser_tools.Tool) []const u8 {
     return switch (tool) {
         .goto => "Navigates the page (re-navigating reuses the same object). Waits for `load`. Rejects on navigation failure or timeout. Default timeout 10000 ms.",
-        .evaluate => "Page-side JS escape hatch; resolves to text (JSON for objects/arrays). Several under one `Promise.all` wait on their page-side fetches and timers at the same time.",
+        .evaluate => "Page-side JS escape hatch; resolves to text (JSON for objects/arrays). Several under one `Promise.all` wait on their page-side fetches and timers at the same time. A returned page promise rejects if it is still pending after `timeout` ms (default 30000).",
         .extract => "The only primitive returning a real JS value (object/array). The schema is its only argument. See schema below.",
         .classify => "Classifies page state or candidate elements via a decision model (Gemini Decisions or TypeSafe Jev): an array of categories, or an object of presets and questions. Replay calls the model live and needs " ++ lp.App.decision_env_hint ++ ".",
         .waitForSelector => "`waitFor*` default timeout 5000 ms, or 15000 ms for `waitForSelector`/`waitForScript` before `load`.",
@@ -218,6 +218,8 @@ fn note(tool: browser_tools.Tool) []const u8 {
         .findElement => "`name` is a case-insensitive substring, or a JS regex literal like `/sign (in|up)/` (also case-insensitive).",
         .callPageTool => "Runs a tool the page registered through WebMCP; returns its text result.",
         .getCookies => "Returns an array of cookie objects for the page's host, HttpOnly ones included; `[]` when none match.",
+        .setCookies => "Takes the array `getCookies` returns, so `page.setCookies({ cookies: saved })` restores a login, HttpOnly cookies included. Not recorded: cookie values stay out of saved scripts.",
+        .getClipboard => "Returns the text currently in the browser's clipboard (e.g. after clicking a Copy button), or `\"\"` when empty.",
         .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .consoleLogs, .getUrl, .getEnv, .popups, .pageTools => "",
     };
 }
@@ -237,7 +239,7 @@ const prose_head =
     \\
     \\- `Page` is the only global. `new Page()` makes a page and `await page.goto(url)` navigates it; every other primitive is a **method on that page**: `const page = new Page(); await page.goto(url); page.extract({...}); page.click(sel);`.
     \\- No `window`, `document`, DOM, `localStorage` — read pages with `page.extract(...)`, run page-side JS only via `page.evaluate("...")`.
-    \\- No `require`, `process`, `fs`, npm. Standard ECMAScript built-ins only (`JSON`, `Map`, template literals, …).
+    \\- No `require`, `process`, `fs`, `URL`, `URLSearchParams`, `fetch`, `setTimeout`, npm. Standard ECMAScript built-ins only (`JSON`, `Map`, `RegExp`, template literals, …).
     \\- `page.goto(...)` and `page.evaluate(...)` are **async — always `await` them**. The other page methods are **synchronous**: `const data = page.extract({...})`, never `await page.extract(...)`. The script body runs as an async function, so top-level `await` is allowed.
     \\- **Re-navigating reuses the same page**: `await page.goto(url2)` keeps `page` valid and points it at the new URL, discarding the old page — read it before navigating away. Independent URLs don't share a page: make a `new Page()` for each and load them in parallel (fan-out, best practice 2).
     \\- Page `evaluate("...")` cannot see script variables — interpolate values into the string. Script code cannot see page variables.
@@ -328,10 +330,11 @@ const prose_tail =
     \\| `extract is not defined` (or click/fill/…) | These are methods on the page object, not globals → `const page = new Page(); await page.goto(url); page.extract(...)` |
     \\| `Page must be called with new` | `Page(...)` called without `new` → `const page = new Page();` |
     \\| `page is not navigated or has been closed` | A method on a fresh `new Page()` (or a closed page) → `await page.goto(url)` first |
-    \\| `page handle is no longer valid` | A `goto` on the **same** page closed it and has not succeeded: still in flight (not awaited), failed, or timed out → `await page.goto(...)` before using it (a successful `goto` rebinds the handle). Sibling pages from other `new Page()` calls stay valid. |
+    \\| `page handle is no longer valid` | A `goto` on the **same** page closed it and has not succeeded: still in flight (not awaited), failed, or timed out before the document started loading → `await page.goto(...)` before using it (a successful `goto`, or one that times out after parsing started, binds the handle). Sibling pages from other `new Page()` calls stay valid. |
     \\| `document is not defined` | DOM API in script context → use `page.extract` or `page.evaluate` |
     \\| `[object Promise]` where an evaluate result should be | `page.evaluate` is async → `await page.evaluate(...)` |
     \\| `require is not defined` | Not Node.js |
+    \\| `URL is not defined` | `URL` and `URLSearchParams` are not in the script context → parse URLs with string/RegExp operations, or inside `await page.evaluate(...)` |
     \\| `no page loaded - run page.goto(url) first` | Page method before navigation |
     \\| `invalid arguments` | Wrong arity/shape, non-JSON value, or a field set both positionally and in options |
     \\| `extract: no schema selector matched any element` | All schema fields missed → fix selectors |
@@ -363,6 +366,8 @@ test "skill: golden fragments track the schemas" {
     try testing.expect(std.mem.find(u8, body, "{ url, timeout, save }") != null);
     // backendNodeId has no script form.
     try testing.expect(std.mem.find(u8, body, "backendNodeId }") == null);
+    // URL / URLSearchParams aren't installed in the bare script V8 context.
+    try testing.expect(std.mem.find(u8, body, "`URL is not defined`") != null);
 }
 
 test "skill: write emits frontmatter" {

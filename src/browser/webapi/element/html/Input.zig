@@ -151,6 +151,11 @@ pub fn naturalSize(self: *const Input, comptime axis: Element.Axis, font_size: f
             .width => text_measure.width("0", font_size) * @as(f64, @floatFromInt(self.size())) + font_size * 1.25,
             .height => font_size * text_measure.LINE_HEIGHT,
         },
+        // A "Choose File" button and the "No file chosen" label beside it
+        .file => switch (axis) {
+            .width => text_measure.width("Choose File", font_size) + text_measure.width("No file chosen", font_size) + font_size * 1.25,
+            .height => font_size * text_measure.LINE_HEIGHT,
+        },
         else => null,
     };
 }
@@ -1122,10 +1127,10 @@ fn stepUp(self: *Input, n_: ?i32, frame: *Frame) !void {
 }
 
 fn stepDown(self: *Input, n_: ?i32, frame: *Frame) !void {
-    return self.stepBy(-(n_ orelse 1), frame);
+    return self.stepBy(-@as(i64, n_ orelse 1), frame);
 }
 
-fn stepBy(self: *Input, n: i32, frame: *Frame) !void {
+fn stepBy(self: *Input, n: i64, frame: *Frame) !void {
     const typ = self._input_type;
     if (!hasNumericValue(typ)) return error.InvalidStateError;
     const step = self.allowedValueStep() orelse return error.InvalidStateError;

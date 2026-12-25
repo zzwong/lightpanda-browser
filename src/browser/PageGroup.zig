@@ -35,13 +35,16 @@ const Node = @import("webapi/Node.zig");
 const Window = @import("webapi/Window.zig");
 const Element = @import("webapi/Element.zig");
 const FileList = @import("webapi/FileList.zig");
+const FontFaceSet = @import("webapi/css/FontFaceSet.zig");
 const PointList = @import("webapi/svg/PointList.zig");
 const StringList = @import("webapi/svg/StringList.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
+const AnimatedRect = @import("webapi/svg/AnimatedRect.zig");
 const AnimatedLength = @import("webapi/svg/AnimatedLength.zig");
 const AnimatedNumber = @import("webapi/svg/AnimatedNumber.zig");
 const AnimatedString = @import("webapi/svg/AnimatedString.zig");
 const WorkerGlobalScope = @import("webapi/WorkerGlobalScope.zig");
+const HTMLCollection = @import("webapi/collections/HTMLCollection.zig");
 const AnimatedEnumeration = @import("webapi/svg/AnimatedEnumeration.zig");
 const AnimatedTransformList = @import("webapi/svg/AnimatedTransformList.zig");
 const AnimatedPreserveAspectRatio = @import("webapi/svg/AnimatedPreserveAspectRatio.zig");
@@ -96,6 +99,9 @@ style_version: usize = 0,
 // Moves for the changes only getComputedStyle's cascade sees. This moves
 // none of the versions above.
 cascade_version: usize = 0,
+
+// Whether any of these documents ever defined a custom element.
+has_custom_elements: bool = false,
 
 // The next Element._style_slot to hand out.
 next_style_slot: u32 = 1,
@@ -167,10 +173,14 @@ svg_animated_enumerations: AnimatedEnumeration.Lookup = .empty,
 svg_animated_lengths: AnimatedLength.Lookup = .empty,
 svg_animated_numbers: AnimatedNumber.Lookup = .empty,
 svg_animated_preserve_aspect_ratios: AnimatedPreserveAspectRatio.Lookup = .empty,
+svg_animated_rects: AnimatedRect.Lookup = .empty,
 svg_animated_strings: AnimatedString.Lookup = .empty,
 svg_animated_transform_lists: AnimatedTransformList.Lookup = .empty,
 _svg_point_lists: PointList.Lookup = .empty,
 _svg_string_lists: StringList.Lookup = .empty,
+
+// The collections getElementsByTagName returned that JS still holds.
+tag_name_collections: HTMLCollection.TagNameLookup = .empty,
 
 // Same as above, but for Nodes (slot assigments apply to both Element AND
 // Text nodes)
@@ -185,6 +195,8 @@ origins: std.StringHashMapUnmanaged(*js.Origin) = .empty,
 blob_urls: Blob.UrlMap = .empty,
 
 _file_lists: std.ArrayList(*FileList) = .empty,
+
+_font_face_sets: std.ArrayList(*FontFaceSet) = .empty,
 
 // Stream bodies still being read by text(), json() and the like.
 _body_reads: std.DoublyLinkedList = .{},
@@ -212,7 +224,8 @@ globals: js.GlobalTracker,
 
 // Allocated in its own arena, which deinit releases last.
 pub fn init(session: *Session) !*PageGroup {
-    const arena = try session.arena_pool.acquire(.large, "Page.arena");
+    const gpa = session.browser.app.allocator;
+    const arena = try session.arena_factory.acquire("Page.arena");
     errdefer arena.release();
 
     const self = try arena.allocator().create(PageGroup);
@@ -223,9 +236,9 @@ pub fn init(session: *Session) !*PageGroup {
         ._arena = arena,
         .arena = arena.allocator(),
         ._recycling = .init(arena.allocator()),
-        .globals = .init(session.browser.app.allocator),
-        .identity = .{ .allocator = session.browser.app.allocator },
-        .event_listeners = .init(arena.allocator()),
+        .globals = .init(gpa),
+        .identity = .{ .allocator = gpa },
+        .event_listeners = .init(gpa),
     };
     self.recycling = self._recycling.allocator();
     return self;
@@ -263,6 +276,10 @@ pub fn findWindowByName(self: *const PageGroup, name: []const u8) ?*Page {
         }
     }
     return null;
+}
+
+pub fn trackFontFaceSet(self: *PageGroup, fonts: *FontFaceSet) !void {
+    try self._font_face_sets.append(self.arena, fonts);
 }
 
 // Clears the opener of every Page here that `opener` opened: its frame is
@@ -317,6 +334,11 @@ fn deinit(self: *PageGroup) void {
     }
     self._file_lists = .empty;
 
+    for (self._font_face_sets.items) |fonts| {
+        fonts.releaseRef(self);
+    }
+    self._font_face_sets = .empty;
+
     StreamConsumer.releasePending(self);
 
     const session = self.session;
@@ -336,6 +358,7 @@ fn deinit(self: *PageGroup) void {
     }
 
     self.globals.deinit();
+    self.event_listeners.deinit();
 
     if (comptime lp.IS_DEBUG) {
         std.debug.assert(self.origins.count() == 0);

@@ -60,6 +60,7 @@ const ContentTypeEnum = enum {
     application_octet_stream,
     unknown,
     other,
+    other_text,
     other_xml,
 };
 
@@ -81,6 +82,9 @@ const ContentType = union(ContentTypeEnum) {
     // A valid but unrecognized type/subtype. Keeping it would require some
     // memory management of the input. Nothing needs it right now, so why bother.
     other: void,
+    // An unlisted text/* or */*+json. Chrome treats it as text, but
+    // navigating to one it lists as downloaded doesn't show it.
+    other_text: struct { download: bool },
     other_xml: void, // i.e. application/xml or */*+xml
 };
 
@@ -646,10 +650,79 @@ pub fn isXML(self: *const Mime) bool {
 pub fn isText(mime: *const Mime) bool {
     return switch (mime.content_type) {
         .text_xml, .text_html, .text_javascript, .text_plain, .text_css, .text_markdown => true,
-        .application_json => true,
+        .application_json, .other_text => true,
         else => false,
     };
 }
+
+// https://mimesniff.spec.whatwg.org/#javascript-mime-type-essence-match
+// `essence` is a type/subtype with no parameters; matched case-insensitively.
+pub fn isJavaScriptEssence(essence: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, essence, '/') orelse return false;
+    const subtype = essence[slash + 1 ..];
+    if (std.ascii.eqlIgnoreCase(essence[0..slash], "text")) {
+        return javascript_text_subtypes.has(subtype);
+    }
+    return std.ascii.eqlIgnoreCase(essence[0..slash], "application") and javascript_application_subtypes.has(subtype);
+}
+
+// Whether "text/" ++ `subtype` is a JavaScript MIME type, matched
+// case-insensitively. Used for a <script language> attribute.
+pub fn isJavaScriptTextSubtype(subtype: []const u8) bool {
+    return javascript_text_subtypes.has(subtype);
+}
+
+// https://mimesniff.spec.whatwg.org/#javascript-mime-type
+// Keep in sync with is_javascript_type in src/rust/html5ever/prescan.rs.
+const javascript_text_subtypes = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{"ecmascript"},
+    .{"javascript"},
+    .{"javascript1.0"},
+    .{"javascript1.1"},
+    .{"javascript1.2"},
+    .{"javascript1.3"},
+    .{"javascript1.4"},
+    .{"javascript1.5"},
+    .{"jscript"},
+    .{"livescript"},
+    .{"x-ecmascript"},
+    .{"x-javascript"},
+});
+
+const javascript_application_subtypes = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{"ecmascript"},
+    .{"javascript"},
+    .{"x-ecmascript"},
+    .{"x-javascript"},
+});
+
+// The text/* subtypes Chrome downloads when navigated to, rather than showing
+// them (kUnsupportedTextTypes in Chrome's net/base/mime_util.cc).
+const downloaded_text_subtypes = std.StaticStringMap(void).initComptime(.{
+    .{"calendar"},
+    .{"x-calendar"},
+    .{"x-vcalendar"},
+    .{"vcalendar"},
+    .{"vcard"},
+    .{"x-vcard"},
+    .{"directory"},
+    .{"ldif"},
+    .{"qif"},
+    .{"x-qif"},
+    .{"x-csv"},
+    .{"x-vcf"},
+    .{"rtf"},
+    .{"comma-separated-values"},
+    .{"csv"},
+    .{"tab-separated-values"},
+    .{"tsv"},
+    .{"ofx"},
+    .{"vnd.sun.j2me.app-descriptor"},
+    .{"x-ms-iqy"},
+    .{"x-ms-odc"},
+    .{"x-ms-rqy"},
+    .{"x-ms-contact"},
+});
 
 // we expect value to be lowercase
 fn parseContentType(value: []const u8) !struct { ContentType, usize } {
@@ -711,6 +784,15 @@ fn parseContentType(value: []const u8) !struct { ContentType, usize } {
 
     if (std.mem.endsWith(u8, type_name, "+xml")) {
         return .{ .{ .other_xml = {} }, attribute_start };
+    }
+
+    if (std.mem.eql(u8, main_type, "text")) {
+        return .{ .{ .other_text = .{ .download = downloaded_text_subtypes.has(sub_type) } }, attribute_start };
+    }
+
+    if (std.mem.endsWith(u8, sub_type, "+json")) {
+        // Navigation shows only application/*+json.
+        return .{ .{ .other_text = .{ .download = !std.mem.eql(u8, main_type, "application") } }, attribute_start };
     }
 
     return .{ .{ .other = {} }, attribute_start };
@@ -1157,14 +1239,33 @@ test "Mime: parse common" {
 
 test "Mime: parse uncommon" {
     const text_csv = Expectation{
-        .content_type = .{ .other = {} },
+        .content_type = .{ .other_text = .{ .download = true } },
     };
     try expect(text_csv, "text/csv");
     try expect(text_csv, "text/csv;");
     try expect(text_csv, "  text/csv\t  ");
     try expect(text_csv, "  text/csv\t  ;");
 
-    try expect(.{ .content_type = .{ .other = {} } }, "Text/CSV");
+    try expect(text_csv, "Text/CSV");
+
+    try expect(.{ .content_type = .{ .other = {} } }, "application/pdf");
+}
+
+test "Mime: parse other text" {
+    const cases = .{
+        .{ "text/yaml", false },
+        .{ "text/x-python", false },
+        .{ "application/vnd.api+json", false },
+        .{ "application/problem+json; charset=utf-8", false },
+        .{ "text/csv", true },
+        .{ "text/vcard", true },
+        .{ "image/x+json", true },
+    };
+    inline for (cases) |case| {
+        const mime = try Mime.parse(try testing.arena_allocator.dupe(u8, case[0]));
+        try testing.expectEqual(case[1], mime.content_type.other_text.download);
+        try testing.expectEqual(true, mime.isText());
+    }
 }
 
 test "Mime: parse charset" {

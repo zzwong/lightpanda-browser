@@ -17,9 +17,12 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const lp = @import("lightpanda");
 const CDP = @import("../CDP.zig");
 const Frame = @import("../../../browser/Frame.zig");
 const Touch = @import("../../../browser/webapi/event/Touch.zig");
+
+const log = lp.log;
 
 const dom_button = Frame.user_input.mouse_button;
 
@@ -54,6 +57,10 @@ fn dispatchKeyEvent(cmd: *CDP.Command) !void {
         autoRepeat: bool = false,
         // Reported as keyCode and which by keydown and keyup, as in Chrome.
         windowsVirtualKeyCode: u32 = 0,
+        // Editing commands to run as the keydown's default action, in place of
+        // typing its text. Browser Use selects a field's text with `selectAll`
+        // before typing over it; Puppeteer sends them on macOS.
+        commands: []const []const u8 = &.{},
         // Many optional parameters are not implemented yet, see documentation url.
 
         const Type = enum {
@@ -90,9 +97,16 @@ fn dispatchKeyEvent(cmd: *CDP.Command) !void {
 
     switch (params.type) {
         .keyDown, .rawKeyDown => {
+            // Chrome runs commands up to the first it can't execute. One that
+            // runs handles the keydown: no keypress, no text, and a following
+            // `char` is dropped.
+            const runs_command = params.commands.len > 0 and isSelectAll(params.commands[0]);
             const event = try KeyboardEvent.initTrusted(comptime .wrap("keydown"), opts, frame);
-            const prevented = try Frame.user_input.triggerKeyDown(frame, event, text);
-            target.suppress_next_char = prevented and text == null;
+            const prevented = try Frame.user_input.triggerKeyDown(frame, event, if (runs_command) null else text);
+            target.suppress_next_char = (prevented or runs_command) and text == null;
+            if (!prevented) {
+                try runEditingCommands(frame, params.commands);
+            }
         },
         .keyUp => {
             const event = try KeyboardEvent.initTrusted(comptime .wrap("keyup"), opts, frame);
@@ -109,6 +123,22 @@ fn dispatchKeyEvent(cmd: *CDP.Command) !void {
             try Frame.user_input.typeChar(frame, element, event, t);
         },
     }
+}
+
+// Chrome looks editing commands up by name, ignoring case, and stops at the
+// first it can't execute.
+fn runEditingCommands(frame: *Frame, commands: []const []const u8) !void {
+    for (commands) |command| {
+        if (!isSelectAll(command)) {
+            log.debug(.not_implemented, "Input.dispatchKeyEvent", .{ .param = "commands", .command = command });
+            return;
+        }
+        try Frame.user_input.selectAll(frame);
+    }
+}
+
+fn isSelectAll(command: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(command, "selectAll");
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Input/#method-dispatchMouseEvent
@@ -301,7 +331,6 @@ fn insertText(cmd: *CDP.Command) !void {
     try cmd.sendResult(null, .{});
 }
 
-const lp = @import("lightpanda");
 const testing = @import("../testing.zig");
 
 test "cdp.input: insertText is a user edit for tooLong" {
@@ -414,6 +443,91 @@ test "cdp.input: dispatchKeyEvent exposes autoRepeat on keyboard events" {
     const expected = "keydown:Backspace:false,keydown:Backspace:true,keyup:Backspace:false," ++
         "keydown:Backspace:false,keydown:Backspace:true,keyup:Backspace:false,keydown:a:true,keypress:a:true,keyup:a:true,keypress:a:true";
     try testing.expectEqualSlices(u8, expected, actual);
+}
+
+test "cdp.input: dispatchKeyEvent runs the selectAll editing command" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{});
+    const page = try bc.session.createPage();
+    const frame = page.frame().?;
+
+    try frame.navigate("http://localhost:9582/src/browser/tests/mcp_actions.html", .{ .reason = .address_bar, .kind = .{ .push = null } });
+    try testing.waitForPage(bc);
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    _ = try ls.local.compileAndRun(
+        \\const inp = document.getElementById('inp');
+        \\inp.value = 'old';
+        \\inp.focus();
+        \\inp.setSelectionRange(3, 3);
+    , null);
+
+    // Browser Use's agent recipe: a bare "a" carrying the command, no modifier.
+    try ctx.processMessage(.{ .id = 1, .method = "Input.dispatchKeyEvent", .params = .{ .type = "rawKeyDown", .key = "a", .code = "KeyA", .commands = &[_][]const u8{"selectAll"} } });
+    try ctx.processMessage(.{ .id = 2, .method = "Input.dispatchKeyEvent", .params = .{ .type = "keyUp", .key = "a", .code = "KeyA" } });
+    try testing.expect((try ls.local.compileAndRun("inp.selectionStart === 0 && inp.selectionEnd === 3", null)).isTrue());
+    try ctx.processMessage(.{ .id = 3, .method = "Input.insertText", .params = .{ .text = "new" } });
+    try testing.expect((try ls.local.compileAndRun("inp.value === 'new'", null)).isTrue());
+
+    // Names are matched without case, as Chrome does ("SelectAll" from Browser Use's fill_input).
+    _ = try ls.local.compileAndRun("inp.setSelectionRange(3, 3)", null);
+    try ctx.processMessage(.{ .id = 4, .method = "Input.dispatchKeyEvent", .params = .{ .type = "rawKeyDown", .key = "a", .code = "KeyA", .commands = &[_][]const u8{"SelectAll"} } });
+    try testing.expect((try ls.local.compileAndRun("inp.selectionStart === 0 && inp.selectionEnd === 3", null)).isTrue());
+
+    // A cancelled keydown runs no command.
+    _ = try ls.local.compileAndRun("inp.setSelectionRange(3, 3); inp.addEventListener('keydown', (e) => e.preventDefault())", null);
+    try ctx.processMessage(.{ .id = 5, .method = "Input.dispatchKeyEvent", .params = .{ .type = "rawKeyDown", .key = "a", .code = "KeyA", .commands = &[_][]const u8{"selectAll"} } });
+    try testing.expect((try ls.local.compileAndRun("inp.selectionStart === 3 && inp.selectionEnd === 3", null)).isTrue());
+}
+
+test "cdp.input: dispatchKeyEvent editing command replaces the key's text" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{});
+    const page = try bc.session.createPage();
+    const frame = page.frame().?;
+
+    try frame.navigate("http://localhost:9582/src/browser/tests/mcp_actions.html", .{ .reason = .address_bar, .kind = .{ .push = null } });
+    try testing.waitForPage(bc);
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    _ = try ls.local.compileAndRun(
+        \\const inp = document.getElementById('inp');
+        \\inp.focus();
+        \\var keypresses = 0;
+        \\inp.addEventListener('keypress', () => keypresses += 1);
+        \\function reset() { inp.value = 'old'; inp.setSelectionRange(3, 3); }
+        \\reset();
+    , null);
+
+    // A command that runs takes the place of the keydown's text: no keypress, no "a".
+    try ctx.processMessage(.{ .id = 1, .method = "Input.dispatchKeyEvent", .params = .{ .type = "keyDown", .key = "a", .code = "KeyA", .text = "a", .commands = &[_][]const u8{"selectAll"} } });
+    try testing.expect((try ls.local.compileAndRun("inp.value === 'old' && inp.selectionStart === 0 && inp.selectionEnd === 3 && keypresses === 0", null)).isTrue());
+
+    // And drops the char that follows a rawKeyDown (chromedp).
+    _ = try ls.local.compileAndRun("reset()", null);
+    try ctx.processMessage(.{ .id = 2, .method = "Input.dispatchKeyEvent", .params = .{ .type = "rawKeyDown", .key = "a", .code = "KeyA", .commands = &[_][]const u8{"selectAll"} } });
+    try ctx.processMessage(.{ .id = 3, .method = "Input.dispatchKeyEvent", .params = .{ .type = "char", .key = "a", .text = "a" } });
+    try testing.expect((try ls.local.compileAndRun("inp.value === 'old' && inp.selectionStart === 0 && inp.selectionEnd === 3 && keypresses === 0", null)).isTrue());
+
+    // A command that can't run leaves the key's text alone and stops the commands after it.
+    _ = try ls.local.compileAndRun("reset()", null);
+    try ctx.processMessage(.{ .id = 4, .method = "Input.dispatchKeyEvent", .params = .{ .type = "keyDown", .key = "a", .code = "KeyA", .text = "a", .commands = &[_][]const u8{ "bogus", "selectAll" } } });
+    try testing.expect((try ls.local.compileAndRun("inp.value === 'olda' && inp.selectionStart === 4 && inp.selectionEnd === 4 && keypresses === 1", null)).isTrue());
+
+    // Unless the command before it ran.
+    _ = try ls.local.compileAndRun("reset()", null);
+    try ctx.processMessage(.{ .id = 5, .method = "Input.dispatchKeyEvent", .params = .{ .type = "keyDown", .key = "a", .code = "KeyA", .text = "a", .commands = &[_][]const u8{ "selectAll", "bogus" } } });
+    try testing.expect((try ls.local.compileAndRun("inp.value === 'old' && inp.selectionStart === 0 && inp.selectionEnd === 3 && keypresses === 1", null)).isTrue());
 }
 
 test "cdp.input: insertText replaces select()ed value of email and number inputs" {
@@ -981,15 +1095,16 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     const leaf_x = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().x", null)).toF64();
     const leaf_y = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().y", null)).toF64();
 
-    // #outerscroll is a 100px box over 500px of content. A wheel latches to one
-    // scroller: the container takes the whole delta and keeps what doesn't fit,
-    // rather than passing the rest on.
+    // #outerscroll is a 100px box over 516px of content: 500px, below the
+    // leaf <p>'s top margin. A wheel latches to one scroller: the container
+    // takes the whole delta and keeps what doesn't fit, rather than passing
+    // the rest on.
     try ctx.processMessage(.{
         .id = 1,
         .method = "Input.dispatchMouseEvent",
         .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 1000 },
     });
-    const latched = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 0", null);
+    const latched = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 416 && window.scrollY === 0", null);
     try testing.expect(latched.isTrue());
 
     // Saturated now, so the next wheel latches to the viewport instead.
@@ -998,7 +1113,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
         .method = "Input.dispatchMouseEvent",
         .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 100 },
     });
-    const chained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
+    const chained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 416 && window.scrollY === 100", null);
     try testing.expect(chained.isTrue());
 
     // The container's scroll moved the leaf out of its box, and the viewport
@@ -1013,7 +1128,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
         .method = "Input.dispatchMouseEvent",
         .params = .{ .type = "mouseWheel", .x = leaf_x, .y = moved_y, .deltaY = 100 },
     });
-    const contained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
+    const contained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 416 && window.scrollY === 100", null);
     try testing.expect(contained.isTrue());
 
     // Reversing direction latches back to the container, which can move again.

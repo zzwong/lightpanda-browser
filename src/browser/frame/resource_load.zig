@@ -49,7 +49,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         return frame.queueImageEvent(img, .load);
     }
 
-    const arena = try session.getArena(.small, "resource_load.image");
+    const arena = try session.getArena("resource_load.image");
     defer arena.release();
 
     const load = try frame._factory.create(ImageLoad{
@@ -306,8 +306,7 @@ const ImageLoad = struct {
             img._complete = true;
             img._broken = kind == .@"error";
             const dimensions = if (kind == .load) self.dimensions else null;
-            img._natural_width = if (dimensions) |d| d.width else 0;
-            img._natural_height = if (dimensions) |d| d.height else 0;
+            img.setNaturalSize(if (dimensions) |d| d.width else 0, if (dimensions) |d| d.height else 0, frame);
         }
 
         // Released before anything below, because everything below can run JS
@@ -356,18 +355,18 @@ const MediaLoad = struct {
         const body = transfer.responseBody();
         if (self.offset > 0 and status != 206) {
             // The range was ignored: this is the start of the file again.
-            return self.settle(.{ .duration = null });
+            return self.settle(.{ .metadata = .{} });
         }
         // The body is only the partial prefix the request asked for.
         const result = media_duration.parse(body, self.offset, totalSize(transfer, status));
         self.settle(switch (result) {
-            .duration => |seconds| .{ .duration = seconds },
+            .duration => |seconds| .{ .metadata = .{ .seconds = seconds, .size = media_duration.videoSize(body, self.offset) } },
             // A server that ignored the first range would ignore this one.
             .seek => |offset| if (status == 206) .{ .seek = .{
                 .offset = offset,
                 .url = self.url_hash,
-            } } else .{ .duration = null },
-            .unknown => if (isDocument(transfer.contentType(), body)) .undecodable else .{ .duration = null },
+            } } else .{ .metadata = .{} },
+            .unknown => if (isDocument(transfer.contentType(), body)) .undecodable else .{ .metadata = .{} },
         });
     }
 

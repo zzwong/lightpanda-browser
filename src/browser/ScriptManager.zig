@@ -23,6 +23,7 @@ const HttpClient = @import("../network/HttpClient.zig");
 
 const js = @import("js/js.zig");
 const URL = @import("URL.zig");
+const Mime = @import("Mime.zig");
 const Frame = @import("Frame.zig");
 const ScriptManagerBase = @import("ScriptManagerBase.zig");
 
@@ -135,13 +136,13 @@ fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
 // Returns true when a fetch was started: the link's load/error event fires
 // when the fetch settles. false (duplicate hint) = no event will fire.
 // element is null when the hint came from the prescan rather than a <link>.
-pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const u8) !bool {
+pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const u8, opts: struct { deferred: bool = false }) !bool {
     if (self.preloaded_scripts.contains(url)) {
         return false;
     }
 
     const frame = self.frame;
-    const arena = try frame.getArena(.small, "SM.preloadScript");
+    const arena = try frame.getArena("SM.preloadScript");
     errdefer arena.release();
 
     const owned_url = try arena.dupeSentinel(u8, url, 0);
@@ -176,6 +177,7 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         .resource_type = .script,
         .request_mode = settings.request_mode,
         .credentials_mode = settings.credentials_mode,
+        .deferred_script = opts.deferred,
         .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
         .header_callback = Script.headerCallback,
         .done_callback = PreloadedScript.doneCallback,
@@ -212,6 +214,27 @@ fn waitForPreload(self: *ScriptManager, url: [:0]const u8) ?*Script {
     }
 }
 
+// https://html.spec.whatwg.org/#prepare-the-script-element, the "type string"
+fn scriptKind(element: *const Element) ?Script.Extra.FrameExtra.Kind {
+    const script_type = element.getAttributeInterned("type") orelse {
+        const language = element.getAttributeSafe(comptime .wrap("language")) orelse return .javascript;
+        // the type is "text/" + language
+        return if (language.len == 0 or Mime.isJavaScriptTextSubtype(language)) .javascript else null;
+    };
+    if (script_type.len == 0 or Mime.isJavaScriptEssence(std.mem.trim(u8, script_type, "\t\n\x0c\r "))) {
+        return .javascript;
+    }
+    // Like Chrome, whitespace around these isn't trimmed.
+    if (std.ascii.eqlIgnoreCase(script_type, "module")) {
+        return .module;
+    }
+    if (std.ascii.eqlIgnoreCase(script_type, "importmap")) {
+        return .importmap;
+    }
+    // A data block: application/json, application/ld+json, text/template, ...
+    return null;
+}
+
 pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_element: *Element.Html.Script, comptime ctx: []const u8) !void {
     if (script_element._executed) {
         // If a script tag gets dynamically created and added to the dom:
@@ -231,29 +254,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
         return;
     }
 
-    const kind: Script.Extra.FrameExtra.Kind = blk: {
-        const script_type = element.getAttributeInterned("type") orelse break :blk .javascript;
-        if (script_type.len == 0) {
-            break :blk .javascript;
-        }
-        if (std.ascii.eqlIgnoreCase(script_type, "application/javascript")) {
-            break :blk .javascript;
-        }
-        if (std.ascii.eqlIgnoreCase(script_type, "text/javascript")) {
-            break :blk .javascript;
-        }
-        if (std.ascii.eqlIgnoreCase(script_type, "module")) {
-            break :blk .module;
-        }
-        if (std.ascii.eqlIgnoreCase(script_type, "importmap")) {
-            break :blk .importmap;
-        }
-
-        // "type" could be anything, but only the above are ones we need to process.
-        // Common other ones are application/json, application/ld+json, text/template
-
-        return;
-    };
+    const kind = scriptKind(element) orelse return;
 
     const frame = self.frame;
     const base_url = frame.base();
@@ -275,7 +276,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
     // released early on the adoption path — so the errdefer can't double-free.
     var handover = false;
 
-    const arena = try frame.getArena(.small, "SM.addFromElement");
+    const arena = try frame.getArena("SM.addFromElement");
     errdefer if (handover == false) {
         arena.release();
     };
@@ -468,6 +469,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             .resource_type = .script,
             .request_mode = settings.request_mode,
             .credentials_mode = settings.credentials_mode,
+            .deferred_script = kind != .module,
             .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
             .header_callback = Script.headerCallback,
             .done_callback = Script.doneCallback,
@@ -520,7 +522,7 @@ fn addInlineScript(self: *ScriptManager, script_element: *Element.Html.Script, f
         return;
     }
 
-    const arena = try frame.getArena(@sizeOf(Script) + if (borrowed == null) source_len else 0, "SM.addInlineScript");
+    const arena = try frame.getArena("SM.addInlineScript");
     errdefer arena.release();
 
     const source = borrowed orelse blk: {
@@ -719,7 +721,7 @@ test "ScriptManager: PreloadedScript.shutdownCallback drops a .loading preload" 
 
     // Build a `.loading` preload entry directly (mirroring preloadScript) so the
     // test doesn't depend on the network. shutdownCallback frees the Script.
-    const arena = try frame.getArena(.large, "test.shutdown");
+    const arena = try frame.getArena("test.shutdown");
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,
@@ -749,7 +751,7 @@ test "ScriptManager: waitForPreload stops when teardown is pending" {
     const client = sm.base.client;
     const url: [:0]const u8 = "http://127.0.0.1:9582/pending-preload.js";
 
-    const arena = try frame.getArena(.large, "test.pending_teardown");
+    const arena = try frame.getArena("test.pending_teardown");
     const script = try arena.create(Script);
     script.* = .{
         .arena = arena,
@@ -769,7 +771,7 @@ test "ScriptManager: waitForPreload stops when teardown is pending" {
     client.test_inbox = &inbox;
     defer client.test_inbox = null;
 
-    const message_arena = try client.arena_pool.acquire(.tiny, "test teardown message");
+    const message_arena = try client.arena_factory.acquire("test teardown message");
     // the teardown check reads only whether it's a guest's
     var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
     link.guest = false;
@@ -801,7 +803,7 @@ test "ScriptManager: async script whose submit fails synchronously releases its 
 
     // A dynamically inserted external script is async, the mode whose
     // errorCallback tears the script down itself. On the unfixed code the
-    // second release trips ArenaPool.release's double-release assert from
+    // second release trips ArenaFactory.release's double-release assert from
     // inside this eval — that assert is the test's real check.
     try ls.local.eval(
         \\const s = document.createElement('script');
@@ -822,7 +824,7 @@ test "ScriptManager: preload whose submit fails synchronously releases its arena
 
     const url = "http://127.0.0.1:9582/fails-at-submit.js";
     // A fetch was started (and failed), so the hint's error event fires.
-    try testing.expectEqual(true, try sm.preloadScript(null, url));
+    try testing.expectEqual(true, try sm.preloadScript(null, url, .{}));
     // The failed entry stays for a <script> to consume; reset() frees it.
     try testing.expect(sm.preloaded_scripts.getPtr(url).?.state == .failed);
 }

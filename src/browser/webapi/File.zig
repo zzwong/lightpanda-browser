@@ -86,7 +86,7 @@ pub fn acquireRef(self: *File) void {
 
 pub fn structuredSerialize(self: *const File, writer: *js.StructuredWriter) !void {
     try self._proto.structuredSerialize(writer);
-    writer.writeBytes(self._name);
+    try writer.writeBytes(self._name);
     writer.writeUint64(@bitCast(self._last_modified));
 }
 
@@ -96,7 +96,7 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*File {
     const name = try reader.readBytes();
     const last_modified = try reader.readUint64();
 
-    const arena = try page.getPinnedArena(data.len + mime.len + name.len + 256, "Blob.clone");
+    const arena = try page.getPinnedArena("Blob.clone");
     errdefer arena.release();
 
     const file = try Factory.chainedWithAllocator(arena.allocator(), .{

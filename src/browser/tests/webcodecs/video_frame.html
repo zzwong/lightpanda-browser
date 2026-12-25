@@ -91,6 +91,9 @@
   testing.expectError('TypeError', () => new VideoFrame(data, init).allocationSize({rect: {x: 0, y: 0, width: 2 ** 64, height: 2}}));
   testing.expectError('TypeError', () => new VideoFrame(data));
   testing.expectError('TypeError', () => new VideoFrame({}));
+  // 4 bytes * 2 ** 31 * 2 ** 31 is 2 ** 64: a wrapped size accepted a short buffer
+  testing.expectError('TypeError', () => new VideoFrame(new Uint8Array(4096), {format: 'RGBA', timestamp: 0, codedWidth: 2 ** 31, codedHeight: 2 ** 31}));
+  testing.expectError('TypeError', () => new VideoFrame(new Uint8Array(4096), {format: 'RGBA', timestamp: 0, codedWidth: 2 ** 32 - 1, codedHeight: 2 ** 32 - 1}));
   // we don't decode images
   testing.expectError('InvalidStateError', () => new VideoFrame(document.createElement('img'), {timestamp: 0}));
 }
@@ -188,5 +191,39 @@
     get format() { data.buffer.transfer(0); return 'RGBA'; },
     timestamp: 0,
   }));
+}
+</script>
+
+<script id=transfer_ignores_detached_property>
+{
+  // Page code can define a buffer's `detached` property. The transfer list is
+  // checked against the buffer itself, so no getter runs once the data is read.
+  const init = {format: 'RGBA', codedWidth: 64, codedHeight: 64, timestamp: 0};
+  let calls = 0;
+
+  const data = new Uint8Array(16384);
+  Object.defineProperty(data.buffer, 'detached', {get() { calls += 1; data.buffer.transfer(0); return false; }});
+  new VideoFrame(data, {...init, transfer: [data.buffer]}).close();
+  testing.expectEqual(0, data.byteLength);
+
+  // Nor the getter of another buffer in the list.
+  const source = new Uint8Array(16384);
+  const other = new ArrayBuffer(8);
+  Object.defineProperty(other, 'detached', {get() { calls += 1; source.buffer.transfer(0); return false; }});
+  new VideoFrame(source, {...init, transfer: [other]}).close();
+  testing.expectEqual(16384, source.byteLength);
+  testing.expectEqual(0, other.byteLength);
+  testing.expectEqual(0, calls);
+
+  // The property's value doesn't count either.
+  const attached = new ArrayBuffer(8);
+  Object.defineProperty(attached, 'detached', {value: true});
+  new VideoFrame(new Uint8Array(16384), {...init, transfer: [attached]}).close();
+  testing.expectEqual(0, attached.byteLength);
+
+  const detached = new ArrayBuffer(8);
+  detached.transfer();
+  Object.defineProperty(detached, 'detached', {value: false});
+  testing.expectError('DataCloneError', () => new VideoFrame(new Uint8Array(16384), {...init, transfer: [detached]}));
 }
 </script>

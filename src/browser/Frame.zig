@@ -259,6 +259,9 @@ _ongoing_navigate: ?OngoingNavigation = null,
 // for the very common case where we're sure there isn't any.
 _maybe_meta_refresh: bool = false,
 
+// See Window.print
+_print_state: enum { idle, requested, printing } = .idle,
+
 // The URL of the current frame
 url: [:0]const u8 = "about:blank",
 
@@ -298,7 +301,6 @@ call_arena: Allocator,
 
 // An arena with a lifetime guaranteed to be for exactly 1 invoking of a Zig
 // function from JS. Best arena to use, when possible.
-_local_arena: *lp.Arena,
 local_arena: Allocator,
 
 parent: ?*Frame,
@@ -363,11 +365,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     const parent = opts.parent;
 
     const session = page.session;
-    const call_arena = try session.getArena(.medium, "call_arena");
+    const call_arena = try session.getArena("call_arena");
     errdefer call_arena.release();
-
-    const local_arena = try session.getArena(.medium, "local_arena");
-    errdefer local_arena.release();
 
     const factory = page.factory;
     const document = (try factory.document(Node.Document.HTMLDocument{
@@ -387,9 +386,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         .document = document,
         .window = undefined,
         ._call_arena = call_arena,
-        ._local_arena = local_arena,
         .call_arena = call_arena.allocator(),
-        .local_arena = local_arena.allocator(),
+        .local_arena = session.browser.env.local_arena,
         ._frame_id = frame_id,
         ._session = session,
         .documents = &session.browser.documents,
@@ -456,7 +454,6 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         .identity = &page.group.identity,
         .identity_arena = page_arena,
         .call_arena = self.call_arena,
-        .local_arena = self.local_arena,
     });
     errdefer browser.env.destroyContext(self.js);
     self.main_js = self.js;
@@ -497,7 +494,9 @@ pub fn deinit(self: *Frame) void {
             // don't try to free the frame again.
             iframe._window = null;
         }
+        const child_id = frame._frame_id;
         frame.deinit();
+        self._session.removeNavigation(child_id);
     }
 
     // The Page outlives an iframe or popup that re-navigates: don't leave its
@@ -583,7 +582,6 @@ pub fn deinit(self: *Frame) void {
     self._style_manager.deinit();
 
     self._call_arena.release();
-    self._local_arena.release();
 }
 
 pub fn handle(self: *const Frame) JS.FrameHandle {
@@ -599,7 +597,7 @@ fn openerFrame(window: *const Window) ?*Frame {
 // Frees what local_arena holds. For Zig code that runs outside a JS call
 // (CDP, fetch), where no Caller resets it.
 pub fn resetLocalArena(self: *Frame) void {
-    self._local_arena.reset(if (comptime lp.IS_DEBUG) 0 else JS.Caller.LOCAL_ARENA_RETAIN);
+    self.main_js.env.resetLocalArena();
 }
 
 pub fn viewportChanged(self: *Frame) void {
@@ -698,12 +696,12 @@ pub fn headersForRequest(self: *Frame, transfer: *HttpClient.Transfer, opts: JS.
     }
 }
 
-pub fn getArena(self: *Frame, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self._session.getArena(size_or_bucket, debug);
+pub fn getArena(self: *Frame, debug: []const u8) !*lp.Arena {
+    return self._session.getArena(debug);
 }
 
-pub fn getPinnedArena(self: *Frame, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self._session.getPinnedArena(size_or_bucket, debug);
+pub fn getPinnedArena(self: *Frame, debug: []const u8) !*lp.Arena {
+    return self._session.getPinnedArena(debug);
 }
 
 // HTML's "completely loaded": the load event has been dispatched.
@@ -786,12 +784,14 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             }
         }
 
-        self.url = if (is_about_blank)
-            "about:blank"
-        else if (is_srcdoc)
+        // about:blank keeps its query and fragment, but normalized:
+        // ABOUT:blank?foo#a b becomes about:blank?foo#a%20b
+        self.url = if (is_srcdoc)
             "about:srcdoc"
+        else if (std.mem.eql(u8, request_url, "about:blank"))
+            "about:blank"
         else
-            try self.page_arena.dupeSentinel(u8, request_url, 0);
+            try URL.resolve(self.page_arena, "", request_url, .{});
         self._requested_url = self.url;
 
         // even though about:blank navigations may share the same _data_, we
@@ -837,7 +837,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
                 log.debug(.js, "invalid blob", .{ .url = request_url });
                 return error.BlobNotFound;
             };
-            const parse_arena = try self.getArena(.medium, "Frame.parseBlob");
+            const parse_arena = try self.getArena("Frame.parseBlob");
             defer parse_arena.release();
             // A script executed mid-parse can revoke the blob URL, letting GC
             // free the buffer under the parser; parse a copy.
@@ -860,7 +860,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
                     return error.InjectBlankFailed;
                 };
             } else {
-                const parse_arena = try self.getArena(content.len, "Frame.parseSrcdoc");
+                const parse_arena = try self.getArena("Frame.parseSrcdoc");
                 defer parse_arena.release();
                 // A script executed mid-parse can rewrite the srcdoc attribute,
                 // freeing the value under the parser; parse a copy.
@@ -885,7 +885,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             .frame_id = self._frame_id,
             .loader_id = self._loader_id,
             .url = request_url,
-            .timestamp = lp.datetime.timestamp(.boot),
+            .timestamp_us = lp.datetime.microTimestamp(.boot),
         });
 
         self.recordNavigateTelemetry(false);
@@ -900,10 +900,12 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
                 .method = opts.method,
             },
             .url = request_url,
-            .timestamp = lp.datetime.timestamp(.boot),
+            .timestamp_us = lp.datetime.microTimestamp(.boot),
         });
 
-        if (self.parent == null) {
+        // An iframe's first about:blank is the entry it was created with, which
+        // its first real navigation replaces.
+        if (self.parent == null or opts.reason != .initialFrameNavigation or !URL.isAboutBlank(request_url)) {
             const navigation = session.navigationFor(self);
             navigation._current_navigation_kind = opts.kind;
             try navigation.commitNavigation(self);
@@ -999,7 +1001,7 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         .req_id = transfer.id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
         .is_pending_root = is_pending_root,
     });
 
@@ -1039,7 +1041,7 @@ fn recordNavigateTelemetry(self: *Frame, tls: bool) void {
 // as the caller almost certainly doesn't expect the frame to go away during the
 // call. So, we schedule the navigation for the next tick.
 pub fn scheduleNavigation(self: *Frame, request_url: []const u8, opts: NavigateOpts, nt: Navigation) !void {
-    const arena = try self._session.getArena(.small, "scheduleNavigation");
+    const arena = try self._session.getArena("scheduleNavigation");
     errdefer arena.release();
     return self.scheduleNavigationWithArena(arena, request_url, opts, nt);
 }
@@ -1055,7 +1057,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
 
         if (URL.isAboutBlank(request_url)) {
             // navigate will handle this special case
-            break :blk .{ "about:blank", true };
+            break :blk .{ try URL.resolve(arena.allocator(), "", request_url, .{}), true };
         }
 
         if (std.mem.eql(u8, request_url, "about:srcdoc")) {
@@ -1190,9 +1192,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
             .navigation_type = .fragment,
         });
 
-        if (target.parent == null) {
-            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
-        }
+        try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
 
         // `:target` matches off the fragment, which just changed.
         change.documentStateChanged(.target, target);
@@ -1235,9 +1235,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
             .navigation_type = .other,
         });
 
-        if (target.parent == null) {
-            try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
-        }
+        try session.navigationFor(target).updateEntries(target.url, opts.kind, target, true);
 
         // `:target` matches off the fragment, which might have just changed.
         change.documentStateChanged(.target, target);
@@ -1649,7 +1647,7 @@ fn _documentIsLoaded(self: *Frame) !void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 }
 
@@ -1801,7 +1799,7 @@ fn _documentIsComplete(self: *Frame) !void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 
     if (self._event_manager.hasDirectListeners(window_target, "pageshow")) {
@@ -1814,6 +1812,11 @@ fn _documentIsComplete(self: *Frame) !void {
     }
 
     self.notifyParentLoadComplete();
+
+    // Last: an afterprint handler often removes the frame or closes the window.
+    if (self._print_state == .requested) {
+        try Window.firePrintEvents(self);
+    }
 }
 
 fn notifyParentLoadComplete(self: *Frame) void {
@@ -1940,7 +1943,7 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
             .req_id = self._req_id,
             .frame_id = self._frame_id,
             .loader_id = self._loader_id,
-            .timestamp = lp.datetime.timestamp(.boot),
+            .timestamp_us = lp.datetime.microTimestamp(.boot),
         });
     }
 
@@ -2046,12 +2049,17 @@ fn processBody(self: *Frame, transfer: *HttpClient.Transfer, body: []const u8) !
                 }
                 self._parse_state = .{ .html = .{ .xml = true } };
             },
-            .application_json, .text_javascript, .text_css, .text_plain, .text_markdown => {
-                // Plain text decodes with its BOM, else the Content-Type
-                // charset, else UTF-8.
-                const label = Mime.bomCharset(body) orelse mime.explicitCharset();
-                self.charset = if (h5e.EncodingInfo.forLabel(label)) |info| info.name() else "UTF-8";
-                self._parse_state = .text;
+            .application_json, .text_javascript, .text_css, .text_plain, .text_markdown, .other_text => {
+                if (mime.content_type == .other_text and mime.content_type.other_text.download) {
+                    // Chrome downloads these (CSV, vCard...) rather than showing them.
+                    self._parse_state = .raw;
+                } else {
+                    // Plain text decodes with its BOM, else the Content-Type
+                    // charset, else UTF-8.
+                    const label = Mime.bomCharset(body) orelse mime.explicitCharset();
+                    self.charset = if (h5e.EncodingInfo.forLabel(label)) |info| info.name() else "UTF-8";
+                    self._parse_state = .text;
+                }
             },
             .image_jpeg, .image_gif, .image_png, .image_webp => {
                 self._parse_state = .image;
@@ -2118,7 +2126,7 @@ fn frameDone(self: *Frame, body: []const u8) !void {
         });
     };
 
-    const parse_arena = try self.getArena(.medium, "Frame.parse");
+    const parse_arena = try self.getArena("Frame.parse");
     defer parse_arena.release();
 
     var parser = Parser.init(parse_arena.allocator(), self.document.asNode(), self, .{ .allow_declarative_shadow = true });
@@ -2293,7 +2301,7 @@ fn navigateFailed(self: *Frame, err: anyerror) void {
     self._session.notification.dispatch(.frame_navigate_failed, &.{
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
         .url = self.url,
         .err = err,
         .opts = self._navigated_options orelse .{},
@@ -2321,7 +2329,7 @@ fn errorPageNavigated(self: *Frame) !void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 }
 
@@ -2421,6 +2429,9 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     try Frame.init(new_frame, frame_id, self.page, .{ .parent = self });
     errdefer new_frame.deinit();
 
+    try session.createNavigation(new_frame);
+    errdefer session.removeNavigation(frame_id);
+
     // until the navigate commits, the iframe is about:blank and inherits the parent's origin
     try new_frame.js.setOrigin(self.origin);
 
@@ -2434,19 +2445,20 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     new_frame._http_owner.block_all = !loading;
     iframe._window = new_frame.window;
     errdefer iframe._window = null;
-    try new_frame.window.setName(iframe.asElement().getName() orelse "", self);
+    try new_frame.window.setName(iframe.asElement().getName() orelse "");
 
     // on first load, dispatch frame_created event
     self._session.notification.dispatch(.frame_child_frame_created, &.{
         .parent_id = self._frame_id,
         .frame_id = new_frame._frame_id,
         .loader_id = new_frame._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 
     const url = blk: {
         if (URL.isAboutBlank(src)) {
-            break :blk "about:blank"; // navigate will handle this special case
+            // navigate will handle this special case
+            break :blk try URL.resolve(self.call_arena, "", src, .{});
         }
         if (std.mem.eql(u8, src, "about:srcdoc")) {
             break :blk "about:srcdoc"; // navigate will handle this special case
@@ -2544,7 +2556,7 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
             break :blk "about:blank";
         }
         if (URL.isAboutBlank(opts.url)) {
-            break :blk "about:blank";
+            break :blk try URL.resolve(self.call_arena, "", opts.url, .{});
         }
         const frame_base = base_blk: {
             var frame = self;
@@ -2559,7 +2571,7 @@ pub fn openPopup(self: *Frame, opts: OpenPopupOpts) !*Frame {
         break :blk try URL.resolve(self.call_arena, frame_base, opts.url, .{ .encoding = self.charset });
     };
 
-    const popup = try self._session.openPopup(self.page, .{
+    const popup = try self._session.openPopup(self, .{
         .url = resolved_url,
         .name = opts.name,
         .opener = opts.opener,
@@ -2694,8 +2706,9 @@ fn queueEvent(self: *Frame, event: QueuedEvent) !void {
     }
 }
 
-// An element that becomes inert can't stay focused. Fire its blur on the next tick
-fn scheduleFocusFixup(self: *Frame) !void {
+// A focused element that stops being focusable (inert, hidden, outside the
+// top modal) loses focus. Like browsers, fire its blur on a later tick.
+pub fn scheduleFocusFixup(self: *Frame) !void {
     if (self._focus_fixup_pending or self.document._active_element == null) {
         return;
     }
@@ -2704,7 +2717,7 @@ fn scheduleFocusFixup(self: *Frame) !void {
             const f: *Frame = @ptrCast(@alignCast(ctx));
             f._focus_fixup_pending = false;
             const active = f.document._active_element orelse return null;
-            if (active.asNode().isInert(f)) {
+            if (active.isFocusable(f) == false) {
                 try active.blur(f);
             }
             return null;
@@ -2788,7 +2801,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     const element = link.asElement();
 
     // HttpClient will take out a larger arena for the body, if necessary
-    const arena = try session.getArena(.large, "Frame.loadExternalStylesheet");
+    const arena = try session.getArena("Frame.loadExternalStylesheet");
     defer arena.release();
 
     const resolved = URL.resolve(arena.allocator(), self.base(), href, .{ .encoding = self.charset }) catch |err| {
@@ -3008,7 +3021,7 @@ pub fn notifySettled(self: *Frame) void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 }
 
@@ -3018,7 +3031,7 @@ pub fn notifyNetworkIdle(self: *Frame) void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 }
 
@@ -3028,7 +3041,7 @@ pub fn notifyNetworkAlmostIdle(self: *Frame) void {
         .req_id = self._req_id,
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp_us = lp.datetime.microTimestamp(.boot),
     });
 }
 
@@ -3111,7 +3124,8 @@ const RemoveNodeOpts = struct {
     // if it isn't AND null if the parent is cross-document. Why cross-document?
     // because a remove + add-to-another-document behaves like a distinct remove
     // + add. Where as a remove+add-to-the-same-document behaves more like a
-    // "move", e.g. it doesn't require idmap changes NOR disconnectedCallbacks.
+    // "move", e.g. it doesn't require idmap changes. Custom elements do get
+    // their disconnectedCallback, but it's queued by the insertion.
     reconnect_to: ?*Node,
     // Set to false when the caller queues its own combined mutation record
     notify_observers: bool = true,
@@ -3134,7 +3148,8 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
     const next_sibling = child.nextSibling();
 
     // Capture child's index before removal for live range updates (DOM spec remove steps 4-7)
-    const child_index_for_ranges: ?u32 = if (self._live_ranges.first != null)
+    // Like Chrome, a range inside child isn't moved to an internal fragment.
+    const child_index_for_ranges: ?u32 = if (self._live_ranges.first != null and isInternalFragment(parent) == false)
         parent.getChildIndex(child)
     else
         null;
@@ -3191,7 +3206,7 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
             // one's in their Build.connected, when they're in place.
             self.unlistMovedStyleSheets(child, old_root);
             // but it isn't a REAL disconnect (more like a move), so there's
-            // nothing else to do, e.g. no disconnectedCallback
+            // nothing else to do. The insertion queues the disconnectedCallback.
             return;
         }
         // The destination is detached: this is a real disconnect.
@@ -3479,6 +3494,8 @@ const InsertNodeOpts = struct {
     run_ready: bool = true,
     // The parent's root (parser only, avoids having to look it up)
     parser_root: ?*Node = null,
+    // Atomic move (moveBefore): custom elements aren't disconnected/connected
+    move: bool = false,
 };
 pub fn insertNodeRelative(self: *Frame, parent: *Node, child: *Node, relative: InsertNodeRelative, opts: InsertNodeOpts) !void {
     return self._insertNodeRelative(false, parent, child, relative, opts);
@@ -3612,6 +3629,9 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
         self.notifyChildInserted(parent, child);
     }
 
+    // Before any script runs: it can look up what it was inserted with.
+    try self.registerInserted(parent_root, parent_is_connected, child, opts);
+
     // Inserting into a not-yet-started script runs the script's
     // children-changed steps first, then the inserted nodes' own ready work
     // (whatwg/html#10188: the outer script executes before an inner one).
@@ -3628,7 +3648,11 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
         // types that have ready work), so pass the incumbent `self`.
         try self.nodeIsReadySubtree(child);
     }
+}
 
+// Adds the ids of an inserted node and its descendants to their new scope and,
+// if they became connected, enqueues their connectedCallbacks.
+fn registerInserted(self: *Frame, parent_root: *Node, parent_is_connected: bool, child: *Node, opts: InsertNodeOpts) !void {
     // nothing to register, and nothing can become connected.
     const new_id_map = idMapForRoot(parent_root) orelse {
         // The destination has no id scope, it's detached and outside of a
@@ -3639,7 +3663,10 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
     if (!opts.adopting_to_new_document) {
         if (opts.previous_root) |previous_root| {
             if (previous_root == parent_root) {
-                // The child already belongs to this scope; nothing to do.
+                // The child already belongs to this scope
+                if (parent_is_connected and opts.move == false) {
+                    try self.enqueueReconnected(child);
+                }
                 return;
             }
             if (rootIsConnected(previous_root)) {
@@ -3652,8 +3679,9 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
                         try new_id_map.add(el, id);
                     }
                 }
-                // but beause it was and stays connected, we don't trigger
-                // a connectedCallback.
+                if (parent_is_connected and opts.move == false) {
+                    try self.enqueueReconnected(child);
+                }
                 return;
             }
             // The child was in a detached tree (removeNode already cleaned a
@@ -3676,6 +3704,19 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
             try Element.Html.Custom.enqueueConnectedCallbackOnElement(false, el, self);
             try Element.Html.Custom.enqueueShadowTreeCallbacks(el, .connected, self);
         }
+    }
+}
+
+// `child` was moved from one connected parent to another. The callbacks are
+// queued in pairs because reactions run per element: a parent gets both of its
+// callbacks before its child gets any.
+fn enqueueReconnected(self: *Frame, child: *Node) !void {
+    if (self.page_group.has_custom_elements == false) {
+        return;
+    }
+    var tw = TreeWalker.Full.Elements.init(child, .{});
+    while (tw.next()) |el| {
+        try Element.Html.Custom.enqueueReconnectedCallbacksOnElement(el, self);
     }
 }
 
@@ -3716,7 +3757,7 @@ pub fn attributeChange(self: *Frame, element: *Element, name: String, value: Str
         const old = if (old_value) |o| o.str() else null;
         popover.attributeChanged(element, old, value.str(), self);
     } else if (name.eql(comptime .wrap("style"))) {
-        element._flags.has_inline_style = true;
+        element.noteInlineStyle(value.str());
         self.styleAttributeChanged(element, value.str());
     } else if (name.eql(comptime .wrap("inert"))) {
         self.scheduleFocusFixup() catch |err| {
@@ -3826,6 +3867,11 @@ fn updateRangesForNodeInsertion(self: *Frame, parent: *Node, child_index: u32) v
         const ar: *AbstractRange = @fieldParentPtr("_range_link", link);
         ar.updateForNodeInsertion(parent, child_index);
     }
+}
+
+fn isInternalFragment(node: *Node) bool {
+    const fragment = node.is(Node.DocumentFragment) orelse return false;
+    return fragment._internal;
 }
 
 /// Update all live ranges after a node removal.
@@ -4214,6 +4260,20 @@ pub fn resolveTargetFrame(self: *Frame, target_name: []const u8) TargetFrame {
     return .{ .frame = self };
 }
 
+/// The target of a link or form in this frame's document: its own, else the
+/// first <base target>'s.
+/// https://html.spec.whatwg.org/#get-an-element's-target
+pub fn elementTarget(self: *Frame, element: *Element) ?[]const u8 {
+    if (element.getAttributeInterned("target")) |target| {
+        if (target.len != 0) {
+            // Chrome treats an empty target as absent (not per spec as far as I can tell)
+            return target;
+        }
+    }
+    const base_element = (self.document.querySelector(comptime .wrap("base[target]"), self) catch return null) orelse return null;
+    return base_element.getAttributeInterned("target");
+}
+
 /// Per spec the opener is withheld unless the element has rel=opener.
 pub fn openBlankTarget(self: *Frame, element: *Element, url: []const u8) !*Frame {
     return self.openPopup(.{
@@ -4284,7 +4344,8 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
                 break :blk ft;
             }
         }
-        break :blk form_element.getAttributeInterned("target");
+        const owner = form_element.ownerFrame(self) orelse return;
+        break :blk owner.elementTarget(form_element);
     };
 
     const target: TargetFrame = blk: {
@@ -4393,7 +4454,7 @@ pub fn submitForm(self: *Frame, submitter_: ?*Element, form_: ?*Element.Html.For
 
     const is_post = std.mem.eql(u8, method, "post");
 
-    const arena = try self._session.getArena(.medium, "submitForm");
+    const arena = try self._session.getArena("submitForm");
     errdefer arena.release();
 
     var boundary_buf: [36]u8 = undefined;
@@ -4464,6 +4525,7 @@ test "WebApi: Frame" {
 }
 
 test "WebApi: Frames" {
+    testing.expectLog(&.{ .page_error, .page_error, .page_error, .page_error });
     try testing.htmlRunner("frames", .{});
 }
 
@@ -4925,6 +4987,30 @@ test "Frame: plain text decodes with its BOM" {
     try @import("dump.zig").root(frame.document, .{}, &buf.writer, frame);
     try testing.expectEqual("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><pre>café&lt;</pre></body></html>", buf.written());
     try testing.expectEqual("UTF-16LE", frame.charset);
+}
+
+test "Frame: other text types render as text" {
+    const replaced = "<pre>{\"a\":\"caf\u{FFFD} &amp; &lt;b&gt;\"}</pre>";
+    const cases = .{
+        // Chrome shows text/* and application/*+json as text.
+        .{ "api", replaced },
+        .{ "problem", replaced },
+        .{ "yaml", replaced },
+        .{ "python", "<pre>{\"a\":\"café &amp; &lt;b&gt;\"}</pre>" },
+        // Chrome downloads these.
+        .{ "csv", "" },
+        .{ "pdf", "" },
+    };
+    inline for (cases) |case| {
+        var page = try testing.pageTest("typed/" ++ case[0], .{});
+        defer page.close();
+
+        const frame = page.frame().?;
+        var buf = std.Io.Writer.Allocating.init(testing.allocator);
+        defer buf.deinit();
+        try @import("dump.zig").root(frame.document, .{}, &buf.writer, frame);
+        try testing.expectEqual("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>" ++ case[1] ++ "</body></html>", buf.written());
+    }
 }
 
 test "Frame: scriptAddedCallback does not run a module when termination is pending" {

@@ -38,6 +38,9 @@ guid: [36]u8,
 file: ?std.Io.File = null,
 /// Suggested filename surfaced to the client, arena-owned.
 filename: []const u8,
+/// Absolute path of `file`, arena-owned. `null` when there is no file, or
+/// when a relative downloadPath couldn't be resolved.
+path: ?[]const u8 = null,
 /// Bytes received so far.
 received: usize = 0,
 // Total bytes, filled if HTTP response advertised one.
@@ -67,6 +70,7 @@ fn init(frame: *Frame, transfer: *HttpClient.Transfer, maybe_suggestion: ?[]cons
         try latin1ToUtf8(frame.page_arena, name);
 
     const succeeded = isSuccessStatus(transfer.responseStatus() orelse 0);
+    var maybe_path: ?[]const u8 = null;
     const maybe_file: ?std.Io.File = if (succeeded == false) null else switch (session.download_behavior) {
         inline .allow, .allow_and_name => |behavior| blk: {
             const download_path = session.download_path orelse {
@@ -80,7 +84,23 @@ fn init(frame: *Frame, transfer: *HttpClient.Transfer, maybe_suggestion: ?[]cons
             try cwd.createDirPath(lp.io, download_path);
             var dir = try cwd.openDir(lp.io, download_path, .{});
             defer dir.close(lp.io);
-            break :blk try dir.createFile(lp.io, on_disk_name, .{ .truncate = true });
+            const file = try dir.createFile(lp.io, on_disk_name, .{ .truncate = true });
+            errdefer file.close(lp.io);
+            // Like Chrome, join the downloadPath the client gave us. A
+            // relative one means nothing to the client, so resolve it.
+            maybe_path = if (std.fs.path.isAbsolute(download_path))
+                try std.fs.path.join(frame.page_arena, &.{ download_path, on_disk_name })
+            else
+                dir.realPathFileAlloc(lp.io, on_disk_name, frame.page_arena) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    // Not every platform can resolve it (Linux needs /proc),
+                    // and the file is written either way: report no path.
+                    else => path: {
+                        log.warn(.frame, "download path", .{ .err = err, .url = url });
+                        break :path null;
+                    },
+                };
+            break :blk file;
         },
         .deny => unreachable, // Must be handled before.
         .stream => null, // Will be streamed over CDP, no need to file.
@@ -101,6 +121,7 @@ fn init(frame: *Frame, transfer: *HttpClient.Transfer, maybe_suggestion: ?[]cons
         .guid = guid,
         .file = maybe_file,
         .filename = filename,
+        .path = maybe_path,
         .received = 0,
         // Like Chrome, a failed download reports 0/0 bytes, whatever the
         // response advertised.
@@ -133,7 +154,7 @@ pub fn fromTransfer(frame: *Frame, transfer: *HttpClient.Transfer) !Download {
         return error.UnexpectedHttpStatus;
     }
 
-    const maybe_suggestion = dispositionFilename(disposition) orelse (try urlBasename(frame.page_arena, frame.url));
+    const maybe_suggestion = (try dispositionFilename(frame.page_arena, disposition)) orelse (try urlBasename(frame.page_arena, frame.url));
     return init(frame, transfer, maybe_suggestion) catch |err| switch (err) {
         error.OutOfMemory => return err,
         // As before, a download we can't write renders the response instead.
@@ -248,6 +269,7 @@ fn report(self: *const Download, state: lp.Notification.DownloadProgress.State) 
             .total_bytes = self.total orelse self.received,
             .received_bytes = self.received,
             .state = state,
+            .file_path = if (state == .completed) self.path else null,
         });
     }
 }
@@ -267,7 +289,7 @@ fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderRes
     const status = transfer.responseStatus() orelse return .abort;
 
     // A Content-Disposition filename wins over the `download` attribute.
-    const disposition_name = if (contentDisposition(transfer)) |disposition| dispositionFilename(disposition) else null;
+    const disposition_name = if (contentDisposition(transfer)) |disposition| try dispositionFilename(frame.page_arena, disposition) else null;
     const maybe_suggestion = disposition_name orelse
         sanitizeFilename(download.filename) orelse (try urlBasename(frame.page_arena, final_url));
 
@@ -354,21 +376,30 @@ fn contentDisposition(transfer: *HttpClient.Transfer) ?HttpClient.Header {
 // Extracts the filename from a Content-Disposition header, handling the quoted,
 // unquoted, and RFC 5987 (filename*=charset''value) forms. Path components are
 // stripped so the result is always a bare basename.
-fn dispositionFilename(disposition: HttpClient.Header) ?[]const u8 {
-    // Prefer the extended filename*= form when present, per RFC 6266.
-    if (disposition.param("filename*")) |ext| {
-        // charset'lang'value — take everything after the second quote.
-        if (std.mem.findScalar(u8, ext, '\'')) |first| {
-            if (std.mem.findScalarPos(u8, ext, first + 1, '\'')) |second| {
-                return sanitizeFilename(ext[second + 1 ..]);
-            }
+fn dispositionFilename(arena: Allocator, disposition: HttpClient.Header) !?[]const u8 {
+    // Prefer the extended filename*= form when present, per RFC 6266. Like
+    // Chrome, fall back to filename= when it's malformed or its UTF-8 doesn't
+    // decode.
+    if (disposition.param("filename*")) |ext| ext: {
+        // charset'lang'value — take everything after the second quote. The
+        // value is percent-encoded (RFC 8187); `init` turns the bytes of a
+        // legacy charset into UTF-8.
+        const first = std.mem.findScalar(u8, ext, '\'') orelse break :ext;
+        const second = std.mem.findScalarPos(u8, ext, first + 1, '\'') orelse break :ext;
+        const is_utf8 = std.ascii.eqlIgnoreCase(ext[0..first], "utf-8");
+        if (try percentDecodedFilename(arena, ext[second + 1 ..], is_utf8)) |name| {
+            return name;
         }
-        return sanitizeFilename(ext);
     }
-    if (disposition.param("filename")) |name| {
+
+    const name = disposition.param("filename") orelse return null;
+    if (std.mem.findScalar(u8, name, '%') == null) {
+        // Can be in a legacy charset; `init` turns it into UTF-8.
         return sanitizeFilename(name);
     }
-    return null;
+    // Like Chrome, a percent-encoded filename= is decoded, and dropped if the
+    // result isn't UTF-8.
+    return percentDecodedFilename(arena, name, true);
 }
 
 // Strips any directory components, guarding against path traversal. Content-
@@ -403,7 +434,22 @@ fn urlBasename(arena: Allocator, url: []const u8) !?[]const u8 {
     }
 
     const name = sanitizeFilename(path) orelse return null;
-    return try arena.dupe(u8, name);
+    return percentDecodedFilename(arena, name, false);
+}
+
+// Percent-decodes a filename, as Chrome does for the URL path and for
+// Content-Disposition, then strips any path that a decoded %2F produced. A
+// decoded control byte (%00, %0A) is replaced with '_' so it never reaches the
+// file name on disk. With `require_utf8`, a result that isn't UTF-8 is null.
+fn percentDecodedFilename(arena: Allocator, encoded: []const u8, require_utf8: bool) !?[]const u8 {
+    const decoded = std.Uri.percentDecodeInPlace(try arena.dupe(u8, encoded));
+    if (require_utf8 and std.unicode.utf8ValidateSlice(decoded) == false) {
+        return null;
+    }
+    for (decoded) |*c| {
+        if (c.* < 0x20 or c.* == 0x7f) c.* = '_';
+    }
+    return sanitizeFilename(decoded);
 }
 
 const testing = @import("../testing.zig");
@@ -413,17 +459,41 @@ fn dispositionHeader(value: []const u8) HttpClient.Header {
 }
 
 test "Download: dispositionFilename" {
-    try testing.expectEqualSlices(u8, "report.csv", dispositionFilename(dispositionHeader("attachment; filename=\"report.csv\"")).?);
-    try testing.expectEqualSlices(u8, "report.csv", dispositionFilename(dispositionHeader("attachment; filename=report.csv")).?);
-    try testing.expectEqualSlices(u8, "r e.csv", dispositionFilename(dispositionHeader("attachment; filename=\"r e.csv\"")).?);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectEqual("report.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"report.csv\""))).?);
+    try testing.expectEqual("report.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=report.csv"))).?);
+    try testing.expectEqual("r e.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"r e.csv\""))).?);
     // RFC 5987 extended form is preferred over the plain filename when present
-    // (the value is taken verbatim after the charset'lang' prefix).
-    try testing.expectEqualSlices(u8, "extended.txt", dispositionFilename(dispositionHeader("attachment; filename=\"fallback.txt\"; filename*=UTF-8''extended.txt")).?);
-    try testing.expect(dispositionFilename(dispositionHeader("attachment")) == null);
+    // (the value after the charset'lang' prefix is percent-decoded).
+    try testing.expectEqual("extended.txt", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"fallback.txt\"; filename*=UTF-8''extended.txt"))).?);
+    try testing.expect((try dispositionFilename(a, dispositionHeader("attachment"))) == null);
     // Path components are stripped to guard against traversal.
-    try testing.expectEqualSlices(u8, "evil.sh", dispositionFilename(dispositionHeader("attachment; filename=\"../../evil.sh\"")).?);
-    try testing.expectEqualSlices(u8, "evil.sh", dispositionFilename(dispositionHeader("attachment; filename=\"..\\..\\evil.sh\"")).?);
-    try testing.expect(dispositionFilename(dispositionHeader("attachment; filename=\"..\"")) == null);
+    try testing.expectEqual("evil.sh", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"../../evil.sh\""))).?);
+    try testing.expectEqual("evil.sh", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"..\\..\\evil.sh\""))).?);
+    try testing.expect((try dispositionFilename(a, dispositionHeader("attachment; filename=\"..\""))) == null);
+    // filename*= is percent-encoded; Rails sends this form for every download.
+    try testing.expectEqual("my report.pdf", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"my report.pdf\"; filename*=UTF-8''my%20report.pdf"))).?);
+    try testing.expectEqual("na\xc3\xafve.txt", (try dispositionFilename(a, dispositionHeader("attachment; filename*=UTF-8''na%C3%AFve.txt"))).?);
+    // ISO-8859-1 bytes are decoded here, then converted to UTF-8 by `init`.
+    try testing.expectEqual("caf\xe9.txt", (try dispositionFilename(a, dispositionHeader("attachment; filename*=iso-8859-1''caf%E9.txt"))).?);
+    try testing.expectEqual("evil.sh", (try dispositionFilename(a, dispositionHeader("attachment; filename*=UTF-8''..%2F..%2Fevil.sh"))).?);
+    try testing.expectEqual("a_b_.txt", (try dispositionFilename(a, dispositionHeader("attachment; filename*=UTF-8''a%00b%0A.txt"))).?);
+    // A UTF-8 filename*= that doesn't decode, or a malformed one, falls back
+    // to filename=.
+    try testing.expectEqual("fallback.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"fallback.csv\"; filename*=UTF-8''caf%E9.csv"))).?);
+    try testing.expect((try dispositionFilename(a, dispositionHeader("attachment; filename*=UTF-8''caf%E9.csv"))) == null);
+    try testing.expectEqual("fallback.txt", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"fallback.txt\"; filename*=extended.txt"))).?);
+    try testing.expect((try dispositionFilename(a, dispositionHeader("attachment; filename*=extended.txt"))) == null);
+    // Chrome percent-decodes filename= too, and drops it if the result isn't UTF-8.
+    try testing.expectEqual("my report.pdf", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"my%20report.pdf\""))).?);
+    try testing.expectEqual("my report.pdf", (try dispositionFilename(a, dispositionHeader("attachment; filename=my%20report.pdf"))).?);
+    try testing.expectEqual("caf\xc3\xa9.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"caf%C3%A9.csv\""))).?);
+    try testing.expect((try dispositionFilename(a, dispositionHeader("attachment; filename=\"caf%E9.csv\""))) == null);
+    // A filename= without '%' is kept as is, legacy charset bytes included.
+    try testing.expectEqual("caf\xe9.csv", (try dispositionFilename(a, dispositionHeader("attachment; filename=\"caf\xe9.csv\""))).?);
 }
 
 test "Download: urlBasename" {
@@ -431,8 +501,11 @@ test "Download: urlBasename" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    try testing.expectEqualSlices(u8, "report.csv", (try urlBasename(a, "http://x.com/a/b/report.csv")).?);
-    try testing.expectEqualSlices(u8, "report.csv", (try urlBasename(a, "http://x.com/report.csv?v=1#x")).?);
+    try testing.expectEqual("report.csv", (try urlBasename(a, "http://x.com/a/b/report.csv")).?);
+    try testing.expectEqual("report.csv", (try urlBasename(a, "http://x.com/report.csv?v=1#x")).?);
     try testing.expect((try urlBasename(a, "http://x.com/")) == null);
     try testing.expect((try urlBasename(a, "data:text/csv,name%2Cvalue")) == null);
+    try testing.expectEqual("my file.pdf", (try urlBasename(a, "http://x.com/a/my%20file.pdf")).?);
+    try testing.expectEqual("caf\xc3\xa9.csv", (try urlBasename(a, "http://x.com/caf%C3%A9.csv")).?);
+    try testing.expectEqual("evil.txt", (try urlBasename(a, "http://x.com/a/%2e%2e%2fevil.txt")).?);
 }

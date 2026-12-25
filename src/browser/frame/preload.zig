@@ -41,14 +41,14 @@ pub fn scriptHint(frame: *Frame, element: ?*Element.Html, href: []const u8) bool
         return false;
     }
 
-    const arena = frame.getArena(.small, "preload.scriptHint") catch return false;
+    const arena = frame.getArena("preload.scriptHint") catch return false;
     defer arena.release();
 
     const resolved = URL.resolve(arena.allocator(), frame.base(), href, .{ .encoding = frame.charset }) catch return false;
     if (!URL.isRemoteScheme(resolved)) {
         return false;
     }
-    return frame._script_manager.preloadScript(element, resolved) catch false;
+    return frame._script_manager.preloadScript(element, resolved, .{}) catch false;
 }
 
 // start prefetching <link rel="modulepreload" href=...>. element is the hint
@@ -83,7 +83,7 @@ pub fn prescan(frame: *Frame, html: []const u8) void {
     if (frame.isGoingAway() or frame._parse_mode == .fragment) {
         return;
     }
-    const arena = frame.getArena(.small, "preload.prescan") catch return;
+    const arena = frame.getArena("preload.prescan") catch return;
     defer arena.release();
 
     var scan = Prescan{ .frame = frame, .base = frame.base(), .arena = arena.allocator() };
@@ -106,7 +106,7 @@ const Prescan = struct {
             .base => {
                 self.base = URL.resolve(self.arena, self.base, href, .{ .encoding = frame.charset }) catch return;
             },
-            .script => {
+            .script, .script_deferred => {
                 if (hasNonRemoteScheme(href)) {
                     return;
                 }
@@ -114,7 +114,7 @@ const Prescan = struct {
                 if (URL.isRemoteScheme(resolved) == false) {
                     return;
                 }
-                _ = frame._script_manager.preloadScript(null, resolved) catch {};
+                _ = frame._script_manager.preloadScript(null, resolved, .{ .deferred = kind == .script_deferred }) catch {};
             },
             .module => {
                 if (hasNonRemoteScheme(href)) {
@@ -203,7 +203,7 @@ pub const Stylesheet = struct {
     body: HttpClient.Body = .empty,
 
     fn fetch(frame: *Frame, base: [:0]const u8, href: []const u8) !void {
-        const arena = try frame.getArena(.small, "preload.Stylesheet");
+        const arena = try frame.getArena("preload.Stylesheet");
         errdefer arena.release();
 
         const url = try URL.resolve(arena.allocator(), base, href, .{ .encoding = frame.charset });
@@ -312,6 +312,8 @@ test "preload: prescan" {
         \\<script type="module" src="/serve-count/unit_m.js"></script>
         \\<script src="/serve-count/unit_skipped.js" nomodule></script>
         \\<script type="application/json" src="/serve-count/unit_data.js"></script>
+        \\<script type=" application/x-javascript" src="/serve-count/unit_legacy.js"></script>
+        \\<script language="vbscript" src="/serve-count/unit_vbscript.js"></script>
         \\<script src="data:text/javascript,window.unit_data_url = 1;"></script>
         \\<script type="module" src="data:text/javascript,window.unit_data_module = 1;"></script>
         \\<script src=" "></script>
@@ -329,8 +331,9 @@ test "preload: prescan" {
     );
 
     const sm = &frame._script_manager;
-    try testing.expectEqual(2, sm.preloaded_scripts.count());
+    try testing.expectEqual(3, sm.preloaded_scripts.count());
     try testing.expectEqual(true, sm.preloaded_scripts.contains("http://127.0.0.1:9582/serve-count/unit_a.js"));
+    try testing.expectEqual(true, sm.preloaded_scripts.contains("http://127.0.0.1:9582/serve-count/unit_legacy.js"));
     try testing.expectEqual(true, sm.preloaded_scripts.contains("http://127.0.0.1:9582/serve-count/sub/based.js"));
 
     try testing.expectEqual(1, sm.base.imported_modules.count());

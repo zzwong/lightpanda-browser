@@ -572,10 +572,10 @@ fn fetchThenResume(self: *CorsGate, transfer: *Transfer, authored_headers: []con
     }
 
     const client = transfer.client;
-    const arena_pool = client.arena_pool;
+    const arena_factory = client.arena_factory;
 
-    const arena = try arena_pool.acquire(.tiny, "CorsGate.CorsPreflightContext");
-    errdefer arena_pool.release(arena);
+    const arena = try arena_factory.acquire("CorsGate.CorsPreflightContext");
+    errdefer arena_factory.release(arena);
 
     const owned_url = try arena.dupeSentinel(u8, transfer.req.url, 0);
     const owned_key = try arena.dupe(u8, key);
@@ -629,9 +629,10 @@ fn fetchThenResume(self: *CorsGate, transfer: *Transfer, authored_headers: []con
         try fetch_transfer.setHeader("Referer", r, .{});
     }
 
-    // internal requests skip this step, so we do it manually here
+    // internal requests skip these steps, so we do them manually here
     fetch_transfer._fetch_site = transfer._fetch_site;
     try HttpClient.setFetchMetadataHeaders(fetch_transfer, transfer.destination());
+    try HttpClient.setPriorityHeader(fetch_transfer);
 
     // Access-Control-Allow-Methods
     try fetch_transfer.setHeader(

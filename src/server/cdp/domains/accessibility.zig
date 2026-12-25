@@ -98,7 +98,7 @@ fn getAXNodeAndAncestors(cmd: *CDP.Command) !void {
     const params: Params = (try cmd.params(Params)) orelse .{};
 
     const target = try cmd.target();
-    const node = try dom.getNode(cmd.arena, target, cmd.input.session_id, params.nodeId, params.backendNodeId, params.objectId);
+    const node = try dom.getNode(cmd.arena, target, cmd.routing_session_id, params.nodeId, params.backendNodeId, params.objectId);
 
     return sendAXNodes(cmd, target, target.mainFrame() orelse return error.FrameNotLoaded, node, .{
         .scope = .ancestors,
@@ -150,7 +150,7 @@ fn checkOwnerFrame(node: *const NodeRegistry.Node, frame: ?*Frame) !void {
 // Reply with the AX nodes `opts` selects around `node`: a `nodes` list, or a
 // single `node` for the .bare_node scope.
 fn sendAXNodes(cmd: *CDP.Command, target: *CDP.Target, frame: *Frame, node: *const NodeRegistry.Node, opts: AXNode.Writer.Opts) !void {
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const writer = try target.axnodeWriter(temp_arena, node, opts);
@@ -465,6 +465,15 @@ test "cdp.accessibility: getChildAXNodes lists an li's ListMarker first" {
     try testing.expectEqual(li_id, marker.get("parentId").?.string);
     try testing.expectEqual("StaticText", axRole(nodes[1].object));
     const marker_id = marker.get("nodeId").?.string;
+    const marker_backend_id: u32 = @intCast(marker.get("backendDOMNodeId").?.integer);
+    const li_backend_id = try std.fmt.parseInt(u32, li_id, 10);
+    try testing.expectEqual(try std.fmt.parseInt(u32, marker_id, 10), marker_backend_id);
+    try testing.expect(marker_backend_id != li_backend_id);
+
+    // The marker's backendDOMNodeId resolves via DOM.resolveNode.
+    try ctx.processMessage(.{ .id = 10, .method = "DOM.resolveNode", .params = .{ .backendNodeId = marker_backend_id } });
+    const resolved = (try testing.sentResult(&ctx, 10)).get("object").?.object;
+    try testing.expectEqual("HTMLLIElement", resolved.get("className").?.string);
 
     // The li lists the marker, and its id doesn't change.
     try ctx.processMessage(.{ .id = 5, .method = "Accessibility.getAXNodeAndAncestors", .params = .{ .nodeId = try std.fmt.parseInt(u32, li_id, 10) } });
@@ -489,6 +498,8 @@ test "cdp.accessibility: getChildAXNodes lists an li's ListMarker first" {
     _ = try testing.sentResult(&ctx, 8);
     try ctx.processMessage(.{ .id = 9, .method = "Accessibility.getChildAXNodes", .params = .{ .id = marker_id } });
     try ctx.expectSentError(-31998, "NodeNotFound", .{ .id = 9 });
+    try ctx.processMessage(.{ .id = 11, .method = "DOM.resolveNode", .params = .{ .backendNodeId = marker_backend_id } });
+    try ctx.expectSentError(-31998, "UnknownNode", .{ .id = 11 });
 
     // The frame must own the node.
     try ctx.processMessage(.{ .id = 4, .method = "Accessibility.getChildAXNodes", .params = .{
@@ -638,14 +649,14 @@ test "cdp.accessibility: ignoredReasons names why a node is hidden" {
     }
 }
 
-test "cdp.accessibility: aria-hidden on body and option is ignored" {
+test "cdp.accessibility: aria-hidden excludes descendants from names but is ignored on body and option" {
     var ctx = try testing.context();
     defer ctx.deinit();
 
     _ = try ctx.loadBrowserContext(.{ .id = "BID-A", .url = "cdp/ax_aria_hidden_body.html" });
 
-    inline for (.{ .{ "btn", "button" }, .{ "opt", "option" } }, 0..) |case, i| {
-        const dom_id, const role = case;
+    inline for (.{ .{ "btn", "button", "b" }, .{ "opt", "option", "o" }, .{ "link", "link", "Inbox" } }, 0..) |case, i| {
+        const dom_id, const role, const name = case;
         try ctx.processMessage(.{ .id = 2 * i + 1, .method = "Runtime.evaluate", .params = .{
             .expression = "document.getElementById('" ++ dom_id ++ "')",
         } });
@@ -656,6 +667,7 @@ test "cdp.accessibility: aria-hidden on body and option is ignored" {
         } });
         const node = (try testing.sentResult(&ctx, 2 * i + 2)).get("nodes").?.array.items[0].object;
         try testing.expectEqual(role, axRole(node));
+        try testing.expectEqual(name, node.get("name").?.object.get("value").?.string);
         try testing.expectEqual(false, node.get("ignored").?.bool);
     }
 }
@@ -750,6 +762,57 @@ test "cdp.accessibility: an iframe's tree is its own" {
             try testing.expect(ids.contains(cid.string));
         }
     }
+}
+
+test "cdp.accessibility: getAXNodeAndAncestors uses routing_session_id" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    _ = try ctx.loadBrowserContext(.{
+        .id = "BID-A",
+        .session_id = "SID-PRIMARY",
+        .target_id = "TID-000000000B".*,
+        .url = "cdp/ax_relatives.html",
+    });
+
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Target.attachToTarget",
+        .params = .{ .targetId = "TID-000000000B", .flatten = true },
+    });
+    const second_sid = (try testing.sentResult(&ctx, 1)).get("sessionId").?.string;
+
+    // Mint an objectId on the second session's inspector, not the primary one.
+    try ctx.processMessage(.{
+        .id = 2,
+        .sessionId = second_sid,
+        .method = "Runtime.evaluate",
+        .params = .{ .expression = "document.getElementById('pic')" },
+    });
+    const object_id = try evaluatedObjectId(&ctx, 2);
+
+    // Wrap the call via Target.sendMessageToTarget so input.session_id is null
+    // while routing_session_id is second_sid.
+    const inner = try std.json.Stringify.valueAlloc(testing.arena_allocator, .{
+        .id = 99,
+        .method = "Accessibility.getAXNodeAndAncestors",
+        .params = .{ .objectId = object_id },
+    }, .{});
+    try ctx.processMessage(.{
+        .id = 3,
+        .method = "Target.sendMessageToTarget",
+        .params = .{ .sessionId = second_sid, .message = inner },
+    });
+
+    try ctx.expectSentEvent("Target.receivedMessageFromTarget", null, .{});
+    const ev = try testing.lastSentEvent(&ctx, "Target.receivedMessageFromTarget");
+    try testing.expectEqual(second_sid, ev.get("sessionId").?.string);
+    const reply = try std.json.parseFromSliceLeaky(std.json.Value, testing.arena_allocator, ev.get("message").?.string, .{});
+    try testing.expectEqual(@as(i64, 99), (reply.object.get("id") orelse return error.NoId).integer);
+    const result = reply.object.get("result") orelse return error.NoResult;
+    const nodes = result.object.get("nodes").?.array.items;
+    try testing.expect(nodes.len >= 2);
+    try expectChain(nodes);
 }
 
 fn expectOutOfTree(node: std.json.ObjectMap, reason: []const u8) !void {

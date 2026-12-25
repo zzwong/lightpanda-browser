@@ -58,9 +58,21 @@ pub fn acquireRef(self: *Selection) void {
     self._rc.acquire();
 }
 
-fn dispatchSelectionChangeEvent(frame: *Frame) !void {
-    const event = try Event.init("selectionchange", .{}, frame.page);
-    try frame._event_manager.dispatch(frame.document.asEventTarget(), event);
+fn scheduleSelectionChange(frame: *Frame) !void {
+    if (frame.document._selectionchange_pending) {
+        return;
+    }
+    try frame.js.scheduler.add(frame, struct {
+        fn run(ctx: *anyopaque) !?u32 {
+            const f: *Frame = @ptrCast(@alignCast(ctx));
+            const document = f.document;
+            document._selectionchange_pending = false;
+            const event = try Event.initTrusted(.wrap("selectionchange"), .{}, f.page);
+            try f._event_manager.dispatch(document.asEventTarget(), event);
+            return null;
+        }
+    }.run, 0, .{ .name = "selection.selectionchange" });
+    frame.document._selectionchange_pending = true;
 }
 
 fn isInTree(self: *const Selection) bool {
@@ -99,7 +111,7 @@ fn getDirection(self: *const Selection) []const u8 {
     return @tagName(self._direction);
 }
 
-fn getFocusNode(self: *const Selection) ?*Node {
+pub fn getFocusNode(self: *const Selection) ?*Node {
     const range = self._range orelse return null;
 
     const node = switch (self._direction) {
@@ -110,7 +122,7 @@ fn getFocusNode(self: *const Selection) ?*Node {
     return if (node.isConnected()) node else null;
 }
 
-fn getFocusOffset(self: *const Selection) u32 {
+pub fn getFocusOffset(self: *const Selection) u32 {
     const range = self._range orelse return 0;
     const focus_node = self.getFocusNode() orelse return 0;
     if (!focus_node.isConnected()) return 0;
@@ -162,7 +174,7 @@ fn addRange(self: *Selection, range: *Range, frame: *Frame) !void {
     }
 
     self.setRange(range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn removeRange(self: *Selection, range: *Range, frame: *Frame) !void {
@@ -171,7 +183,7 @@ fn removeRange(self: *Selection, range: *Range, frame: *Frame) !void {
         return error.NotFound;
     }
     self.setRange(null, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn removeAllRanges(self: *Selection, frame: *Frame) !void {
@@ -181,7 +193,7 @@ fn removeAllRanges(self: *Selection, frame: *Frame) !void {
 
     self.setRange(null, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn collapseToEnd(self: *Selection, frame: *Frame) !void {
@@ -197,7 +209,7 @@ fn collapseToEnd(self: *Selection, frame: *Frame) !void {
 
     self.setRange(new_range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn collapseToStart(self: *Selection, frame: *Frame) !void {
@@ -213,7 +225,7 @@ fn collapseToStart(self: *Selection, frame: *Frame) !void {
 
     self.setRange(new_range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn containsNode(self: *const Selection, node: *Node, partial: bool) !bool {
@@ -245,7 +257,7 @@ fn containsNode(self: *const Selection, node: *Node, partial: bool) !bool {
 fn deleteFromDocument(self: *Selection, frame: *Frame) !void {
     const range = self._range orelse return;
     try range.deleteContents(frame);
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 pub fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void {
@@ -294,7 +306,7 @@ pub fn extend(self: *Selection, node: *Node, _offset: ?u32, frame: *Frame) !void
     }
 
     self.setRange(new_range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 fn getRangeAt(self: *Selection, index: u32) !*Range {
@@ -617,7 +629,7 @@ fn applyModify(self: *Selection, alter: ModifyAlter, new_node: *Node, new_offset
 
             self.setRange(new_range, frame);
             self._direction = .none;
-            try dispatchSelectionChangeEvent(frame);
+            try scheduleSelectionChange(frame);
         },
         .extend => try self.extend(new_node, new_offset, frame),
     }
@@ -639,7 +651,7 @@ pub fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
 
     self.setRange(range, frame);
     self._direction = .forward;
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 pub fn setBaseAndExtent(
@@ -686,7 +698,7 @@ pub fn setBaseAndExtent(
     }
 
     self.setRange(range, frame);
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 pub fn collapse(self: *Selection, _node: ?*Node, _offset: ?u32, frame: *Frame) !void {
@@ -713,7 +725,7 @@ pub fn collapse(self: *Selection, _node: ?*Node, _offset: ?u32, frame: *Frame) !
 
     self.setRange(range, frame);
     self._direction = .none;
-    try dispatchSelectionChangeEvent(frame);
+    try scheduleSelectionChange(frame);
 }
 
 pub fn toString(self: *const Selection, frame: *Frame) ![]const u8 {

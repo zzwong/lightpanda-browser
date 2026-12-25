@@ -39,6 +39,14 @@
   testing.expectError('TypeError', () => new AudioData({...init, data: new Int16Array(1)}));
   testing.expectError('TypeError', () => new AudioData({...init, format: 'nope'}));
 
+  testing.diverges('Chrome limits numberOfChannels to 32 with a NotSupportedError', () => {
+    // frames * channels * 4 is 2 ** 64: a wrapped size accepted an empty buffer
+    const huge = {...init, format: 'f32-planar', numberOfFrames: 2 ** 31, numberOfChannels: 2 ** 31};
+    testing.expectError('TypeError', () => new AudioData({...huge, data: new ArrayBuffer(0)}));
+    testing.expectError('TypeError', () => new AudioData({...huge, data: new ArrayBuffer(64)}));
+    testing.expectError('TypeError', () => new AudioData({...huge, format: 'u8', data: new ArrayBuffer(0)}));
+  });
+
   testing.diverges('Chrome limits sampleRate to [3000, 768000] with a NotSupportedError', () => {
     // a duration beyond u64 saturates
     testing.expectEqual(2 ** 64, new AudioData({...init, sampleRate: 1e-30}).duration);
@@ -128,5 +136,39 @@
     get format() { data.buffer.transfer(0); return 'u8'; },
     numberOfChannels: 1, numberOfFrames: 8, sampleRate: 8000, timestamp: 0,
   }));
+}
+</script>
+
+<script id=transfer_ignores_detached_property>
+{
+  // Page code can define a buffer's `detached` property. The transfer list is
+  // checked against the buffer itself, so no getter runs once the data is read.
+  const init = {format: 'u8', numberOfChannels: 1, numberOfFrames: 16384, sampleRate: 8000, timestamp: 0};
+  let calls = 0;
+
+  const data = new Uint8Array(16384);
+  Object.defineProperty(data.buffer, 'detached', {get() { calls += 1; data.buffer.transfer(0); return false; }});
+  new AudioData({...init, data, transfer: [data.buffer]}).close();
+  testing.expectEqual(0, data.byteLength);
+
+  // Nor the getter of another buffer in the list.
+  const source = new Uint8Array(16384);
+  const other = new ArrayBuffer(8);
+  Object.defineProperty(other, 'detached', {get() { calls += 1; source.buffer.transfer(0); return false; }});
+  new AudioData({...init, data: source, transfer: [other]}).close();
+  testing.expectEqual(16384, source.byteLength);
+  testing.expectEqual(0, other.byteLength);
+  testing.expectEqual(0, calls);
+
+  // The property's value doesn't count either.
+  const attached = new ArrayBuffer(8);
+  Object.defineProperty(attached, 'detached', {value: true});
+  new AudioData({...init, data: new Uint8Array(16384), transfer: [attached]}).close();
+  testing.expectEqual(0, attached.byteLength);
+
+  const detached = new ArrayBuffer(8);
+  detached.transfer();
+  Object.defineProperty(detached, 'detached', {value: false});
+  testing.expectError('DataCloneError', () => new AudioData({...init, data: new Uint8Array(16384), transfer: [detached]}));
 }
 </script>

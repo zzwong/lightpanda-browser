@@ -262,7 +262,7 @@ pub fn render(self: *const CData, writer: *std.Io.Writer, opts: RenderOpts) !boo
     const s = self._data.str();
 
     for (s, 0..) |c, i| {
-        is_w = std.ascii.isWhitespace(c);
+        is_w = isCollapsibleSpace(c);
 
         // Detect the first char type.
         if (prev_w == null) {
@@ -303,6 +303,15 @@ pub fn render(self: *const CData, writer: *std.Io.Writer, opts: RenderOpts) !boo
     }
 
     return false;
+}
+
+// CSS document white space. Form feed and vertical tab, whitespace to
+// std.ascii, are ordinary characters to CSS and are never collapsed.
+pub fn isCollapsibleSpace(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r' => true,
+        else => false,
+    };
 }
 
 pub fn setData(self: *CData, value: ?[]const u8, frame: *Frame) !void {
@@ -506,10 +515,10 @@ pub const JsApi = struct {
     pub const replaceData = bridge.function(CData.replaceData, .{ .ce_reactions = true });
     pub const substringData = bridge.function(CData.substringData, .{});
 
-    pub const remove = bridge.function(CData.remove, .{ .ce_reactions = true });
-    pub const before = bridge.function(CData.before, .{ .ce_reactions = true });
-    pub const after = bridge.function(CData.after, .{ .ce_reactions = true });
-    pub const replaceWith = bridge.function(CData.replaceWith, .{ .ce_reactions = true });
+    pub const remove = bridge.function(CData.remove, .{ .ce_reactions = true, .unscopable = true });
+    pub const before = bridge.function(CData.before, .{ .ce_reactions = true, .unscopable = true });
+    pub const after = bridge.function(CData.after, .{ .ce_reactions = true, .unscopable = true });
+    pub const replaceWith = bridge.function(CData.replaceWith, .{ .ce_reactions = true, .unscopable = true });
 
     pub const nextElementSibling = bridge.accessor(CData.nextElementSibling, null, .{});
     pub const previousElementSibling = bridge.accessor(CData.previousElementSibling, null, .{});

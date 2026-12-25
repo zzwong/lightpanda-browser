@@ -1205,7 +1205,7 @@ fn constructForToken(frame: *Frame, definition: *CustomElementDefinition, tag_na
             log.debug(.js, "custom element constructor", .{ .name = name, .err = err, .type = frame._type, .url = frame.url });
             if (try_catch.thrown()) |thrown| {
                 // Spec: report the exception
-                frame.window.reportException(thrown, frame) catch {};
+                frame.window.reportException(thrown) catch {};
             }
         }
         return err;
@@ -1238,7 +1238,7 @@ fn constructForToken(frame: *Frame, definition: *CustomElementDefinition, tag_na
     };
 
     log.debug(.js, "custom element not usable", .{ .name = name, .reason = reason, .type = frame._type, .url = frame.url });
-    frame.window.reportError(exc, frame) catch {};
+    frame.window.reportError(exc) catch {};
     return error.CustomElementConstructionFailed;
 }
 
@@ -1418,24 +1418,27 @@ fn findDefinition(frame: *Frame, new_target: JS.Function) ?*CustomElementDefinit
 }
 
 fn createCustomizedBuiltIn(frame: *Frame, definition: *CustomElementDefinition, tag: Element.Tag, comptime Interface: type) !*Element {
-    // An interface with subtypes (HTMLMediaElement) is no element's own.
-    if (comptime @hasField(Interface, "_type")) {
-        return error.TypeError;
-    }
     const node = try createElementNS(frame.document, .html, @tagName(tag), null);
     const element = node.as(Element);
     // `extends` has to name an element of the interface super() reached.
-    const matches = if (comptime Interface.Proto == Element.Html)
-        element.is(Interface) != null
-    else if (element.is(Interface.Proto)) |parent|
-        parent.is(Interface) != null
-    else
-        false;
-    if (!matches) {
+    if (isOwnInterface(element, Interface) == false) {
         return error.TypeError;
     }
     try frame.setCustomizedBuiltInDefinition(element, definition);
     return element;
+}
+
+// Whether `Interface` is the element's own interface, not one it inherits.
+pub fn isOwnInterface(element: *Element, comptime Interface: type) bool {
+    // An interface with subtypes (HTMLMediaElement) is no element's own.
+    if (comptime @hasField(Interface, "_type")) {
+        return false;
+    }
+    if (comptime Interface.Proto == Element.Html) {
+        return element.is(Interface) != null;
+    }
+    const parent = element.is(Interface.Proto) orelse return false;
+    return parent.is(Interface) != null;
 }
 
 pub fn createTextNode(document: *const Node.Document, text: []const u8) !*Node {

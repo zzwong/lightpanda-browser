@@ -73,8 +73,7 @@ test "WebApi: Clipboard granted" {
     const browser = testing.test_session.browser;
     defer {
         testing.test_session.clearPermissions();
-        browser.allocator.free(browser.clipboard);
-        browser.clipboard = "";
+        browser.clearClipboard();
     }
     try testing.test_session.setPermission("clipboard-read", .granted);
     try testing.htmlRunner("clipboard_granted.html", .{});

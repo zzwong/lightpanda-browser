@@ -278,9 +278,9 @@ pub fn isSubmitButton(element: *Element) bool {
 pub fn ownerOf(element: *Element) ?*Form {
     // A form attribute is authoritative, even when it names nothing. It
     // resolves in the control's own tree (shadow root or document), not the
-    // calling realm's.
+    // calling realm's. An <img> has a form owner but no form attribute.
     const element_node = element.asNode();
-    if (element_node.isConnected()) {
+    if (element.getTag() != .img and element_node.isConnected()) {
         if (element.getAttributeSafe(comptime .wrap("form"))) |form_id| {
             const form_element = Frame.getElementByIdFromNode(element_node, form_id) orelse return null;
             return form_element.is(Form);
@@ -358,6 +358,7 @@ pub const JsApi = struct {
     };
 
     pub const @"[int]" = bridge.indexed(Form.getAtIndex, null, .{ .null_as_undefined = true });
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     pub const @"[str]" = bridge.namedIndexed(Form.namedItem, null, null, null, struct {
         fn wrap(self: *Form, field_name: []const u8, frame: *Frame) !u32 {
             if (field_name.len == 0) {
@@ -400,4 +401,5 @@ const testing = @import("../../../../testing.zig");
 test "WebApi: HTML.Form" {
     try testing.htmlRunner("element/html/form.html", .{});
     try testing.htmlRunner("element/html/form-validity.html", .{});
+    try testing.htmlRunner("element/html/form_owner.html", .{});
 }

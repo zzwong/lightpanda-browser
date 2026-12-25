@@ -119,6 +119,13 @@ pub fn rulesModified(self: *const CSSStyleSheet, frame: *Frame) void {
     }
 }
 
+// Every rule is about to be replaced. The StyleManager whose index can still
+// point into the old ones, which then go to it rather than being freed.
+fn rulesReplacing(self: *CSSStyleSheet, frame: *Frame) ?*StyleManager {
+    const style_manager = self.ownerStyleManager(frame) orelse return null;
+    return if (style_manager.sheetReplacing(self)) style_manager else null;
+}
+
 pub fn getHref(self: *const CSSStyleSheet) ?[]const u8 {
     return self._href;
 }
@@ -149,7 +156,7 @@ pub fn ensureParsed(self: *CSSStyleSheet, frame: *Frame) !void {
     if (self.getOwnerNode()) |owner| {
         if (owner.is(Element.Html.Style)) |style| {
             // A rebuild can call us outside JS, where nothing resets local_arena
-            const scratch = try frame.getArena(.medium, "CSSStyleSheet.ensureParsed");
+            const scratch = try frame.getArena("CSSStyleSheet.ensureParsed");
             defer scratch.release();
             const text = try style.asNode().getTextContentAlloc(scratch.allocator());
             // No notify: until parsed, the sheet's rules aren't in a cascade.
@@ -162,7 +169,7 @@ pub fn ensureParsed(self: *CSSStyleSheet, frame: *Frame) !void {
 
 /// The <style>'s text changed. Its rules are parsed again when next needed.
 pub fn textChanged(self: *CSSStyleSheet, frame: *Frame) !void {
-    try self.removeAll(frame);
+    try self.removeAll(self.rulesReplacing(frame), frame);
     self._parsed = false;
 }
 
@@ -209,7 +216,7 @@ pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, fra
 
     try self.ensureParsed(frame);
 
-    var entry = try self.parseRule(parsed_rule, frame);
+    var entry = try self.parseRule(parsed_rule, frame) orelse return error.SyntaxError;
     errdefer self.freeEntry(&entry, frame);
 
     // Per spec, an index > rules.length should throw IndexSizeError. But because
@@ -252,7 +259,7 @@ pub fn insertChildRule(self: *CSSStyleSheet, store: *RuleStore, rule: []const u8
         .style => |s| try self.parseStyleRule(s.selector, s.block, depth, frame),
         .at_rule => |a| blk: {
             try checkNestable(.ofAtRule(a.keyword), in_style);
-            break :blk try self.parseAtRule(a, depth, in_style, frame);
+            break :blk try self.parseAtRule(a, depth, in_style, frame) orelse return error.SyntaxError;
         },
     };
     errdefer self.freeEntry(&entry, frame);
@@ -263,9 +270,8 @@ pub fn insertChildRule(self: *CSSStyleSheet, store: *RuleStore, rule: []const u8
         }
     }
 
-    const reads = cascadeReads(&entry, frame);
     try store.insert(frame.page_group.recycling, index, entry);
-    if (reads and store._detached == false) {
+    if (store._detached == false) {
         self.rulesModified(frame);
     }
     return index;
@@ -276,17 +282,10 @@ pub fn deleteChildRule(self: *CSSStyleSheet, store: *RuleStore, index: u32, fram
     if (index >= store.length()) {
         return error.IndexSizeError;
     }
-    const reads = cascadeReads(&store.entries()[index], frame);
     try self.removeRule(store, index, frame);
-    if (reads and store._detached == false) {
+    if (store._detached == false) {
         self.rulesModified(frame);
     }
-}
-
-// Whether adding or removing the rule changes an answer the cascade gives.
-// getComputedStyle's full cascade reads every declaration.
-fn cascadeReads(entry: *const Entry, frame: *const Frame) bool {
-    return StyleManager.readsRule(entry) or frame._session.experimental_features.computedstyle;
 }
 
 fn checkNestable(kind: RuleStore.Kind, in_style: bool) !void {
@@ -315,11 +314,8 @@ fn deleteRule(self: *CSSStyleSheet, index: u32, frame: *Frame) !void {
     if (index >= self._store.length()) {
         return error.IndexSizeError;
     }
-    const reads = cascadeReads(&self._store.entries()[index], frame);
     try self.removeRule(&self._store, index, frame);
-    if (reads) {
-        self.rulesModified(frame);
-    }
+    self.rulesModified(frame);
 }
 
 pub fn replace(self: *CSSStyleSheet, text: []const u8, frame: *Frame) CSSError!js.Promise {
@@ -347,7 +343,7 @@ pub fn replaceRules(self: *CSSStyleSheet, text: []const u8, frame: *Frame) CSSEr
 fn parseInto(self: *CSSStyleSheet, text: []const u8, mode: enum { append, replace }, frame: *Frame) CSSError!void {
     // Collect on scratch so that we don't strand small un-releasable memory
     // as our list grows.
-    const scratch = try frame.getArena(.medium, "CSSStyleSheet.parseInto");
+    const scratch = try frame.getArena("CSSStyleSheet.parseInto");
     defer scratch.release();
 
     const arena = scratch.allocator();
@@ -359,23 +355,23 @@ fn parseInto(self: *CSSStyleSheet, text: []const u8, mode: enum { append, replac
 
     var it = Parser.parseStylesheet(text);
     while (it.next()) |parsed_rule| {
-        var entry = try self.parseRule(parsed_rule, frame);
+        var entry = try self.parseRule(parsed_rule, frame) orelse continue;
         errdefer self.freeEntry(&entry, frame);
         try parsed.append(arena, entry);
     }
 
     if (mode == .replace) {
         // Before the old rules are freed: the cascade holds their selectors
-        self.rulesModified(frame);
-        try self.removeAll(frame);
+        try self.removeAll(self.rulesReplacing(frame), frame);
     }
     try self._store.appendSlice(frame.page_group.recycling, parsed.items);
 }
 
-fn parseRule(self: *CSSStyleSheet, parsed_rule: Parser.Rule, frame: *Frame) CSSError!Entry {
+/// Null for a rule that is dropped when parsed.
+fn parseRule(self: *CSSStyleSheet, parsed_rule: Parser.Rule, frame: *Frame) CSSError!?Entry {
     return switch (parsed_rule) {
-        .style => |s| self.parseStyleRule(s.selector, s.block, 0, frame),
-        .at_rule => |a| self.parseAtRule(a, 0, false, frame),
+        .style => |s| try self.parseStyleRule(s.selector, s.block, 0, frame),
+        .at_rule => |a| try self.parseAtRule(a, 0, false, frame),
     };
 }
 
@@ -396,16 +392,38 @@ fn parseStyleRule(self: *CSSStyleSheet, selector: []const u8, block: []const u8,
 
 /// An at-rule. For grouping ones (@media, @supports, @layer, @container) we keep the prelude
 /// as text, and the block as children rules. For all others, we keep the source
-/// as written.
-fn parseAtRule(self: *CSSStyleSheet, rule: Parser.AtRule, depth: u8, in_style: bool, frame: *Frame) CSSError!Entry {
+/// as written. Null for an @layer whose prelude isn't a list of layer names.
+fn parseAtRule(self: *CSSStyleSheet, rule: Parser.AtRule, depth: u8, in_style: bool, frame: *Frame) CSSError!?Entry {
     const allocator = frame.page_group.recycling;
     const kind: RuleStore.Kind = .ofAtRule(rule.keyword);
+
+    var prelude = rule.prelude;
+    var names: std.Io.Writer.Allocating = .init(allocator);
+    defer names.deinit();
+    if (kind == .layer) {
+        const count = try Parser.writeLayerNames(rule.prelude, &names.writer) orelse return null;
+        if (rule.block == null and count == 0) {
+            return null;
+        }
+        if (rule.block != null and count > 1) {
+            return null;
+        }
+        prelude = names.written();
+    }
+
     const body = switch (kind) {
         .media, .supports, .layer, .container => rule.block,
         else => null,
-    } orelse return Entry.init(allocator, kind, rule.text, try self.nextRuleId());
+    } orelse {
+        if (kind == .layer) {
+            const text = try std.fmt.allocPrint(allocator, "@layer {s};", .{prelude});
+            defer allocator.free(text);
+            return try Entry.init(allocator, kind, text, try self.nextRuleId());
+        }
+        return try Entry.init(allocator, kind, rule.text, try self.nextRuleId());
+    };
 
-    var entry = try Entry.initPrelude(allocator, kind, rule.prelude, try self.nextRuleId());
+    var entry = try Entry.initPrelude(allocator, kind, prelude, try self.nextRuleId());
     errdefer self.freeEntry(&entry, frame);
     entry._children = try RuleStore.init(allocator, self, depth + 1);
 
@@ -421,7 +439,7 @@ fn parseAtRule(self: *CSSStyleSheet, rule: Parser.AtRule, depth: u8, in_style: b
     while (it.next()) |parsed_rule| {
         try self.appendChild(&entry, depth, switch (parsed_rule) {
             .style => |r| try self.parseStyleRule(r.selector, r.block, depth + 1, frame),
-            .at_rule => |a| try self.parseAtRule(a, depth + 1, false, frame),
+            .at_rule => |a| try self.parseAtRule(a, depth + 1, false, frame) orelse continue,
         }, frame);
     }
     try entry._children.?.trim(allocator);
@@ -436,7 +454,7 @@ fn parseNestedRules(self: *CSSStyleSheet, entry: *Entry, block: []const u8, dept
         try self.appendChild(entry, depth, switch (item) {
             .declaration => continue,
             .rule => |r| try self.parseStyleRule(r.selector, r.block, depth + 1, frame),
-            .at_rule => |a| try self.parseAtRule(a, depth + 1, true, frame),
+            .at_rule => |a| try self.parseAtRule(a, depth + 1, true, frame) orelse continue,
         }, frame);
     }
     if (entry._children) |children| {
@@ -478,7 +496,8 @@ fn removeRule(self: *CSSStyleSheet, store: *RuleStore, index: u32, frame: *Frame
     self.detach(view, store.take(index));
 }
 
-fn removeAll(self: *CSSStyleSheet, frame: *Frame) !void {
+// `keeper`: see rulesReplacing
+fn removeAll(self: *CSSStyleSheet, keeper: ?*StyleManager, frame: *Frame) !void {
     const store = &self._store;
 
     const rule_views_count = self._rule_views.count();
@@ -486,7 +505,7 @@ fn removeAll(self: *CSSStyleSheet, frame: *Frame) !void {
         // common fast path, no rule has been given to JS, everything can
         // be directly freed.
         for (store.entries()) |*entry| {
-            self.freeEntry(entry, frame);
+            self.dropEntry(entry, keeper, frame);
         }
         store._len = 0;
         return;
@@ -502,10 +521,19 @@ fn removeAll(self: *CSSStyleSheet, frame: *Frame) !void {
         if (self._rule_views.get(entry._id)) |view| {
             self.detach(view, entry.*);
         } else {
-            self.freeEntry(entry, frame);
+            self.dropEntry(entry, keeper, frame);
         }
     }
     store._len = 0;
+}
+
+fn dropEntry(self: *CSSStyleSheet, entry: *Entry, keeper: ?*StyleManager, frame: *Frame) void {
+    if (keeper) |style_manager| {
+        if (style_manager.retire(entry.*)) {
+            return;
+        }
+    }
+    self.freeEntry(entry, frame);
 }
 
 /// JS holds the rule: it keeps working, out of the sheet.
@@ -529,14 +557,7 @@ fn freeEntry(self: *CSSStyleSheet, entry: *Entry, frame: *Frame) void {
         // nor anything nested in it can have one
         std.debug.assert(self._rule_views.contains(entry._id) == false);
     }
-    const allocator = frame.page_group.recycling;
-    if (entry._children) |children| {
-        for (children.entries()) |*child| {
-            self.freeEntry(child, frame);
-        }
-        children.deinit(allocator);
-    }
-    entry.deinit(allocator);
+    entry.deinitAll(frame.page_group.recycling);
 }
 
 pub const JsApi = struct {
@@ -561,7 +582,6 @@ pub const JsApi = struct {
 };
 
 const testing = @import("../../../testing.zig");
-const CSSStyleProperties = @import("CSSStyleProperties.zig");
 test "WebApi: CSSStyleSheet" {
     testing.silenceLog(&.{.js});
     try testing.htmlRunner("css/stylesheet.html", .{});
@@ -597,57 +617,4 @@ test "WebApi: container @-rule cascade" {
 
 test "WebApi: CSS nesting" {
     try testing.htmlRunner("css/nesting.html", .{});
-}
-
-test "CSSStyleSheet: a rule write or delete the cascade doesn't read skips the rebuild" {
-    const frame = try testing.createFrame();
-    defer testing.test_session.closeAllPages();
-    const sm = &frame._style_manager;
-
-    const doc = frame.document;
-    const html = (try doc.createElement("html", null, frame)).asNode();
-    _ = try doc.asNode().appendChild(html, frame);
-    const body = (try doc.createElement("body", null, frame)).asNode();
-    _ = try html.appendChild(body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div class=\"a\"></div>");
-    const a = body.firstChild().?.as(Element);
-
-    const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
-    try style_el.asNode().setTextContent(".a { display: none; color: red } .b { color: blue } .c { transform: none }", frame);
-    _ = try body.appendChild(style_el.asNode(), frame);
-    const sheet = style_el._sheet orelse return error.NoSheet;
-    try sheet.ensureParsed(frame);
-
-    try testing.expectEqual(true, sm.isHidden(a, .{}));
-    try testing.expectEqual(false, sm.dirty);
-
-    const rule = (try sheet.ruleView(&sheet._store, 0, frame)).as(CSSStyleRule);
-    const style = (try CSSStyleProperties.init(.{ .rule = rule }, frame)).asCSSStyleDeclaration();
-
-    try style.setProperty("color", "green", null, frame);
-    _ = try style.removeProperty("color", frame);
-    try style.setProperty("outline-width", "1px", null, frame);
-    try testing.expectEqual(false, sm.dirty);
-    try testing.expectEqual(true, sm.isHidden(a, .{}));
-
-    // margin-left is read, so a margin write is too
-    try style.setProperty("margin", "1px", null, frame);
-    try testing.expectEqual(true, sm.dirty);
-    try testing.expectEqual(true, sm.isHidden(a, .{}));
-
-    try style.setProperty("--x", "1", null, frame);
-    try testing.expectEqual(true, sm.dirty);
-    try testing.expectEqual(true, sm.isHidden(a, .{}));
-
-    try style.setProperty("display", "block", null, frame);
-    try testing.expectEqual(true, sm.dirty);
-    try testing.expectEqual(false, sm.isHidden(a, .{}));
-
-    try sheet.deleteRule(2, frame);
-    try sheet.deleteRule(1, frame);
-    try testing.expectEqual(false, sm.dirty);
-
-    try sheet.deleteRule(0, frame);
-    try testing.expectEqual(true, sm.dirty);
-    try testing.expectEqual(false, sm.isHidden(a, .{}));
 }

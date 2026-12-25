@@ -41,7 +41,7 @@ fn length(self: *const TouchList) u32 {
     return @intCast(self._touches.len);
 }
 
-pub fn item(self: *TouchList, index: usize) ?*Touch {
+pub fn item(self: *TouchList, index: u32) ?*Touch {
     if (index >= self._touches.len) {
         return null;
     }
@@ -58,6 +58,7 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(TouchList.length, null, .{});
     pub const @"[]" = bridge.indexed(TouchList.item, getIndexes, .{ .null_as_undefined = true });
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     pub const item = bridge.function(TouchList.item, .{});
 
     fn getIndexes(self: *TouchList, frame: *Frame) !js.Array {

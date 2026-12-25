@@ -26,6 +26,7 @@ const Factory = @import("../../../Factory.zig");
 const Event = @import("../../Event.zig");
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const TreeWalker = @import("../../TreeWalker.zig");
 const popover = @import("../popover.zig");
 
 const HtmlElement = @import("../Html.zig");
@@ -37,6 +38,7 @@ pub const Proto = HtmlElement;
 
 // internal state, not reflected to an attribute
 _return_value: []const u8 = "",
+_previously_focused: ?*Element = null,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asHtml(self: *Dialog) *HtmlElement {
@@ -53,17 +55,13 @@ pub fn asNode(self: *Dialog) *Node {
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-show
-/// If the open attribute is set, return; otherwise set it to the empty string.
-/// Focus / inert / top-layer steps are no-ops here — no rendering pipeline.
 pub fn show(self: *Dialog, frame: *Frame) !void {
     if (self.getOpen()) return;
     try self.asElement().setAttributeSafe(comptime .wrap("open"), .wrap(""), frame);
+    try self.focusOnOpen(frame);
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-showmodal
-/// Focus trap, backdrop, and top-layer placement are no-ops — Lightpanda has
-/// no layout/compositor; [open] reflecting through to selectors is what
-/// downstream consumers rely on.
 fn showModal(self: *Dialog, frame: *Frame) !void {
     const node = self.asNode();
     // The dialog's own document, which isn't the caller's for a cross-frame call.
@@ -82,24 +80,57 @@ fn showModal(self: *Dialog, frame: *Frame) !void {
     }
     try self.asElement().setAttributeSafe(comptime .wrap("open"), .wrap(""), frame);
     try modal_dialogs.append(frame.page_arena, self);
+    // Same close-watcher stack as an auto popover, so whichever was shown
+    // last answers Escape.
+    try popover.watchClose(self.asElement(), frame);
+    try self.focusOnOpen(frame);
+}
+
+/// https://html.spec.whatwg.org/multipage/interactive-elements.html#dialog-focusing-steps
+fn focusOnOpen(self: *Dialog, frame: *Frame) !void {
+    const owner = self.asElement().ownerFrame(frame) orelse return;
+    if (!self.asNode().isConnected()) return;
+    self._previously_focused = owner.document._active_element;
+
+    var target = self.asElement();
+    var descendants = TreeWalker.FullExcludeSelf.Elements.init(self.asNode(), .{});
+    while (descendants.next()) |candidate| {
+        if (candidate.is(Dialog) != null or candidate.hasAttributeInterned("popover")) {
+            descendants.tw.skipChildren();
+            continue;
+        }
+        if (candidate.hasAttributeInterned("autofocus") and candidate.isFocusable(owner)) {
+            target = candidate;
+            break;
+        }
+    }
+    // Autofocus is scoped to the dialog. Ordinary fallback also considers
+    // visible elements in nested dialog and popover scopes.
+    if (target == self.asElement()) {
+        var fallback = TreeWalker.FullExcludeSelf.Elements.init(self.asNode(), .{});
+        while (fallback.next()) |candidate| {
+            if (candidate.isFocusable(owner)) {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    try target.focus(owner);
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#close-requests
-/// Escape's close request, handled by the topmost modal dialog's close
-/// watcher: fire `cancel` and, unless a listener cancels it, close the dialog
-/// without changing returnValue. Chrome makes `cancel` cancelable only with
-/// history-action user activation; that isn't tracked, so it always is.
-pub fn requestCloseTopModal(frame: *Frame) !void {
-    const stack = frame.document._modal_dialogs.items;
-    if (stack.len == 0) return;
-    const dialog = stack[stack.len - 1];
-
+/// A modal dialog's answer to Escape's close request (see popover.requestClose,
+/// which picks the topmost close watcher): fire `cancel` and, unless a listener
+/// cancels it, close without changing returnValue. Chrome makes `cancel`
+/// cancelable only with history-action user activation; that isn't tracked,
+/// so it always is.
+pub fn requestClose(self: *Dialog, frame: *Frame) !void {
     const event = try Event.init("cancel", .{ .bubbles = false, .cancelable = true }, frame.page);
-    if (try frame._event_manager.dispatchCancelable(dialog.asElement().asEventTarget(), event)) {
+    if (try frame._event_manager.dispatchCancelable(self.asElement().asEventTarget(), event)) {
         return;
     }
     // A cancel listener may already have closed it; close() is then a no-op.
-    try dialog.close(null, frame);
+    try self.close(null, frame);
 }
 
 /// Whether the dialog is in its document's modal stack, i.e. matches `:modal`.
@@ -114,9 +145,10 @@ fn removeModal(element: *Element, frame: *Frame) void {
     for (list.items, 0..) |item, i| {
         if (item == dialog) {
             _ = list.orderedRemove(i);
-            return;
+            break;
         }
     }
+    popover.unwatchClose(frame, element);
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-close
@@ -124,9 +156,25 @@ fn removeModal(element: *Element, frame: *Frame) void {
 /// returnValue, and queue a `close` event (non-bubbling, non-cancelable).
 pub fn close(self: *Dialog, return_value: ?[]const u8, frame: *Frame) !void {
     if (!self.getOpen()) return;
+    const previous = self._previously_focused;
+    self._previously_focused = null;
+    const was_modal = self.isModal(frame);
     try self.asElement().removeAttribute(comptime .wrap("open"), frame);
     if (return_value) |v| {
         try self.setReturnValue(v, frame);
+    }
+    if (self.asElement().ownerFrame(frame)) |owner| {
+        const active = owner.document._active_element;
+        const focus_inside = active != null and self.asNode().isHostIncludingInclusiveAncestorOf(active.?.asNode());
+        if (was_modal or focus_inside) {
+            if (previous) |target| {
+                if (target.ownerFrame(owner) == owner) try target.focus(owner);
+            }
+            // The opener may have been removed or disabled while the dialog
+            // was open. The now-hidden control keeps focus until the next
+            // rendering update.
+            if (focus_inside and owner.document._active_element == active) try owner.scheduleFocusFixup();
+        }
     }
     try frame.queueElementEvent(self.asHtml(), .close);
 }
@@ -240,4 +288,32 @@ fn pressEscape(frame: *Frame) !void {
     const escape = keyboard.named("Escape");
     try keyboard.dispatch(frame, null, .down, &escape, &.{});
     try keyboard.dispatch(frame, null, .up, &escape, &.{});
+}
+
+test "WebApi: HTML.Dialog focus routes the next key" {
+    const keyboard = @import("../../../frame/keyboard.zig");
+    const arrow = keyboard.named("ArrowRight");
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "reentrant()", "y" },
+        .{ "closeLower()", "y" },
+        .{ "reattach()", "opener" },
+        .{ "nestedFallback()", "inner" },
+    };
+    for (cases) |case| {
+        const page = try testing.pageTest("element/html/dialog_focus_routing.html", .{});
+        defer page.close();
+        const frame = page.frame().?;
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+
+        _ = try ls.local.compileAndRun("byId('opener').focus()", null);
+        _ = try ls.local.compileAndRun(case[0], null);
+        const active = try ls.local.compileAndRun("document.activeElement.id", null);
+        try testing.expectString(case[1], try active.toStringSliceWithAlloc(testing.arena_allocator));
+        try keyboard.dispatch(frame, null, .down, &arrow, &.{});
+        try keyboard.dispatch(frame, null, .up, &arrow, &.{});
+        const recipient = try ls.local.compileAndRun("recipient", null);
+        try testing.expectString(case[1], try recipient.toStringSliceWithAlloc(testing.arena_allocator));
+    }
 }

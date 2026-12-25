@@ -64,7 +64,7 @@ pub const Config = struct {
         if (pairIsInvalid(self.codedWidth, self.codedHeight)) return false;
         if (pairIsInvalid(self.displayAspectWidth, self.displayAspectHeight)) return false;
         if (self.description) |d| {
-            if (codec.isDetachedBuffer(d)) return false;
+            if (d.isDetachedBufferSource()) return false;
         }
         return true;
     }
@@ -78,7 +78,7 @@ pub const Config = struct {
 };
 
 fn init(callbacks: codec.Init, exec: *Execution) !*VideoDecoder {
-    const arena = try exec.getArena(.tiny, "VideoDecoder");
+    const arena = try exec.getArena("VideoDecoder");
     errdefer arena.release();
     return exec._factory.eventTargetWithAllocator(arena.allocator(), VideoDecoder{
         ._proto = undefined,

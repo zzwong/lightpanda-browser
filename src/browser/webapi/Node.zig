@@ -1010,9 +1010,9 @@ pub fn moveBefore(self: *Node, node_val: js.Value, child_val: js.Value, frame: *
     }
 
     if (ref) |r| {
-        try frame.insertNodeRelative(self, node, .{ .before = r }, .{ .previous_root = previous_root });
+        try frame.insertNodeRelative(self, node, .{ .before = r }, .{ .previous_root = previous_root, .move = true });
     } else {
-        try frame.appendNode(self, node, .{ .previous_root = previous_root });
+        try frame.appendNode(self, node, .{ .previous_root = previous_root, .move = true });
     }
 
     if (old_parent) |op| {
@@ -1437,12 +1437,40 @@ pub fn getElementsByTagName(self: *Node, tag_name: []const u8, frame: *Frame) !G
         };
     }
 
-    const arena = try frame.getArena(.tiny, "getElementsByTagName");
+    const arena = try frame.getArena("getElementsByTagName");
     errdefer arena.release();
     return .{ .tag_name = collections.NodeLive(.tag_name).init(self, .{
         .name = try String.init(arena.allocator(), tag_name, .{}),
         .arena = arena,
     }, frame) };
+}
+
+// getElementsByTagName which gets the same collection back for as long as it
+// hasn't been freed.
+pub fn getTagNameCollection(self: *Node, tag_name: []const u8, frame: *Frame) !*collections.HTMLCollection {
+    const group = frame.page.group;
+    if (group.tag_name_collections.get(.{ .root = self, .name = .wrap(tag_name) })) |collection| {
+        return collection;
+    }
+
+    const result = try self.getElementsByTagName(tag_name, frame);
+    errdefer result.deinit();
+
+    // The key outlives tag_name, so its name has to be inline or owned by the
+    // collection. Known tags always fit inline, see the check after Element.Tag.
+    const name: String = switch (result) {
+        .tag_name => |*list| list._filter.name,
+        .tag, .all_elements => .wrap(tag_name),
+    };
+
+    const collection = try frame._factory.create(switch (result) {
+        inline else => |list| list.htmlCollectionValue(),
+    });
+    errdefer frame._factory.destroyStandalone(collection);
+
+    try group.tag_name_collections.putNoClobber(group.arena, .{ .root = self, .name = name }, collection);
+    collection._tag_name_key = .{ .root = self, .name = name };
+    return collection;
 }
 
 // Not exposed in the WebAPI, but used by both Element and Document
@@ -1457,7 +1485,7 @@ pub fn getElementsByTagNameNS(self: *Node, namespace: ?[]const u8, local_name: [
     else
         Element.Namespace.null;
 
-    const arena = try frame.getArena(.tiny, "getElementsByTagNameNS");
+    const arena = try frame.getArena("getElementsByTagNameNS");
     errdefer arena.release();
     return collections.NodeLive(.tag_name_ns).init(self, .{
         .namespace = ns,
@@ -1468,7 +1496,7 @@ pub fn getElementsByTagNameNS(self: *Node, namespace: ?[]const u8, local_name: [
 
 // Not exposed in the WebAPI, but used by both Element and Document
 pub fn getElementsByClassName(self: *Node, class_name: []const u8, frame: *Frame) !collections.NodeLive(.class_name) {
-    const arena = try frame.getArena(.tiny, "getElementsByClassName");
+    const arena = try frame.getArena("getElementsByClassName");
     errdefer arena.release();
     const allocator = arena.allocator();
 
@@ -1496,13 +1524,9 @@ pub fn appendNodes(self: *Node, nodes: []const NodeOrText, frame: *Frame) !void 
         _ = try self.appendChild(child, frame);
         return;
     }
-    const fragment = try DocumentFragment.init(self.getDocument(frame), frame);
+    const fragment = try DocumentFragment.initInternal(self.getDocument(frame), frame);
     const fragment_node = fragment.asNode();
-    // The fragment is internal — JS never sees it, and no mutation record
-    // targets it — so it can be reclaimed once its children have moved out.
-    // If conversion or insertion failed, nodes left inside stay parented to
-    // it (per spec), so it must live on.
-    defer if (fragment_node.firstChild() == null) frame._factory.destroy(fragment);
+    defer fragment.deinitInternal(frame);
     for (nodes) |node_or_text| {
         const child = try node_or_text.toNode(self.getDocument(frame));
         _ = try fragment_node.appendChild(child, frame);
@@ -1516,9 +1540,9 @@ pub fn prependNodes(self: *Node, nodes: []const NodeOrText, frame: *Frame) !void
         _ = try self.insertBefore(child, self.firstChild(), frame);
         return;
     }
-    const fragment = try DocumentFragment.init(self.getDocument(frame), frame);
+    const fragment = try DocumentFragment.initInternal(self.getDocument(frame), frame);
     const fragment_node = fragment.asNode();
-    defer if (fragment_node.firstChild() == null) frame._factory.destroy(fragment);
+    defer fragment.deinitInternal(frame);
     for (nodes) |node_or_text| {
         const child = try node_or_text.toNode(self.getDocument(frame));
         _ = try fragment_node.appendChild(child, frame);
@@ -1539,11 +1563,9 @@ pub fn replaceWithNodes(self: *Node, nodes: []const NodeOrText, frame: *Frame) !
         return;
     }
 
-    const fragment = try DocumentFragment.init(self.getDocument(frame), frame);
+    const fragment = try DocumentFragment.initInternal(self.getDocument(frame), frame);
     const fragment_node = fragment.asNode();
-    defer if (fragment_node.firstChild() == null) {
-        frame._factory.destroy(fragment);
-    };
+    defer fragment.deinitInternal(frame);
     for (nodes) |node_or_text| {
         const child = try node_or_text.toNode(self.getDocument(frame));
         _ = try fragment_node.appendChild(child, frame);
@@ -1563,9 +1585,9 @@ pub fn replaceChildren(self: *Node, nodes: []const NodeOrText, frame: *Frame) !v
         // Several nodes are converted into a fragment first, as append and
         // prepend do: a node passed twice is inserted once, and nodes taken
         // from this parent don't leave a removal record behind.
-        const fragment = try DocumentFragment.init(self.getDocument(frame), frame);
+        const fragment = try DocumentFragment.initInternal(self.getDocument(frame), frame);
         const fragment_node = fragment.asNode();
-        defer if (fragment_node.firstChild() == null) frame._factory.destroy(fragment);
+        defer fragment.deinitInternal(frame);
         for (nodes) |node_or_text| {
             const child = try node_or_text.toNode(self.getDocument(frame));
             _ = try fragment_node.appendChild(child, frame);

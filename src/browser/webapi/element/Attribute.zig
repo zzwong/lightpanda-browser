@@ -26,7 +26,6 @@ const Factory = @import("../../Factory.zig");
 
 const Node = @import("../Node.zig");
 const Element = @import("../Element.zig");
-const GenericIterator = @import("../collections/iterator.zig").Entry;
 
 const String = lp.String;
 const Allocator = std.mem.Allocator;
@@ -35,7 +34,6 @@ pub fn registerTypes() []const type {
     return &.{
         Attribute,
         NamedNodeMap,
-        NamedNodeMap.Iterator,
     };
 }
 
@@ -258,6 +256,7 @@ pub const List = struct {
         const is_id = shouldAddToIdMap(result.normalized, element);
 
         var entry: *Entry = undefined;
+        var changed = true;
         var old_value: ?String = null;
         if (result.entry) |e| {
             // the old bytes are arena-owned or static; they outlive this update
@@ -265,7 +264,10 @@ pub const List = struct {
             if (is_id) {
                 owner.removeElementId(element, e.value());
             }
-            e.setValue(try owner.dupeString(value.str()));
+            changed = !value.eql(old_value.?);
+            if (changed) {
+                e.setValue(try owner.dupeString(value.str()));
+            }
             entry = e;
 
             // An Attr is the attribute itself, so one handed out earlier must
@@ -294,11 +296,14 @@ pub const List = struct {
             };
             try owner.addElementId(parent, element, entry.value());
         }
+        const attr_name = String.wrap(name);
+        const stored = String.wrap(entry.value());
         switch (change) {
-            .dom => Frame.change.attributeSet(element, .wrap(name), old_value, .wrap(entry.value()), owner),
+            .dom => if (changed) Frame.change.attributeSet(element, attr_name, old_value, stored, owner),
             .layout => Frame.change.inertStyleSet(element, owner),
         }
-        owner.attributeChange(element, .wrap(name), .wrap(entry.value()), old_value);
+        // Observers and custom elements still see same-value writes.
+        owner.attributeChange(element, attr_name, stored, old_value);
         return name;
     }
 
@@ -678,21 +683,6 @@ pub const NamedNodeMap = struct {
         return self.removeByName(try self._element.attributeNameNS(namespace, local_name, frame), frame);
     }
 
-    pub fn iterator(self: *const NamedNodeMap, frame: *Frame) !*Iterator {
-        return .init(.{ .list = self }, frame);
-    }
-
-    pub const Iterator = GenericIterator(struct {
-        index: usize = 0,
-        list: *const NamedNodeMap,
-
-        pub fn next(self: *@This(), frame: *Frame) !?*Attribute {
-            const index = self.index;
-            self.index = index + 1;
-            return self.list.getAtIndex(index, frame);
-        }
-    }, null);
-
     pub const JsApi = struct {
         pub const bridge = js.Bridge(NamedNodeMap);
 
@@ -740,17 +730,10 @@ pub const NamedNodeMap = struct {
         pub const removeNamedItem = bridge.function(NamedNodeMap.removeByName, .{ .ce_reactions = true });
         pub const removeNamedItemNS = bridge.function(NamedNodeMap.removeByNameNS, .{ .ce_reactions = true });
         pub const item = bridge.function(_item, .{});
-        fn _item(self: *const NamedNodeMap, index: i32, frame: *Frame) !?*Attribute {
-            // the bridge.indexed handles this, so if we want
-            //   list.item(-2) to return the same as list[-2] we need to
-            // 1 - take an i32 for the index
-            // 2 - return null if it's < 0
-            if (index < 0) {
-                return null;
-            }
-            return self.getAtIndex(@intCast(index), frame);
+        fn _item(self: *const NamedNodeMap, index: u32, frame: *Frame) !?*Attribute {
+            return self.getAtIndex(index, frame);
         }
-        pub const symbol_iterator = bridge.iterator(NamedNodeMap.iterator, .{});
+        pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     };
 };
 
@@ -810,11 +793,9 @@ const boolean_attributes_lookup = std.StaticStringMap(void).initComptime(blk: {
 });
 
 fn writeEscapedAttributeValue(value: []const u8, first_offset: usize, writer: *std.Io.Writer) !void {
-    // Write everything before the first special character
-    try writer.writeAll(value[0..first_offset]);
-
-    var remaining = value[first_offset..];
-    while (std.mem.findAny(u8, remaining, "&\"<>\xc2")) |offset| {
+    var remaining = value;
+    var next: ?usize = first_offset;
+    while (next) |offset| : (next = std.mem.findAny(u8, remaining, "&\"<>\xc2")) {
         try writer.writeAll(remaining[0..offset]);
         const escaped: []const u8 = switch (remaining[offset]) {
             '&' => "&amp;",

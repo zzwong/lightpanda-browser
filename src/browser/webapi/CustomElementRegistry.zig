@@ -105,31 +105,26 @@ pub fn define(self: *CustomElementRegistry, name: []const u8, constructor: js.Fu
     }
     gop.key_ptr.* = owned_name;
     gop.value_ptr.* = definition;
+    frame.page_group.has_custom_elements = true;
 
-    // Upgrade any undefined custom elements with this name
-    var idx: usize = 0;
-    while (idx < frame._undefined_custom_elements.items.len) {
-        const custom = frame._undefined_custom_elements.items[idx];
-        if (!custom._tag_name.eqlSlice(name)) {
-            idx += 1;
-            continue;
-        }
-
-        if (!custom.asElement().asNode().isConnected()) {
-            idx += 1;
-            continue;
-        }
-
-        upgradeCustomElement(custom, definition, frame) catch {
-            _ = frame._undefined_custom_elements.swapRemove(idx);
-            continue;
-        };
-
-        _ = frame._undefined_custom_elements.swapRemove(idx);
-    }
-
+    // Upgrade any undefined custom elements with this name. A customized
+    // built-in only upgrades elements of the tag it extends.
     if (definition.isCustomizedBuiltIn()) {
         try Custom.upgradeBuiltIns(definition, frame);
+    } else {
+        // Collect them all first: the constructors can change the tree and the list.
+        var candidates: std.ArrayList(*Element) = .empty;
+        var idx: usize = 0;
+        while (idx < frame._undefined_custom_elements.items.len) {
+            const custom = frame._undefined_custom_elements.items[idx];
+            if (!custom._tag_name.eqlSlice(name) or !custom.asNode().isConnected()) {
+                idx += 1;
+                continue;
+            }
+            try candidates.append(frame.call_arena, custom.asElement());
+            _ = frame._undefined_custom_elements.swapRemove(idx);
+        }
+        try Custom.upgradeCandidates(candidates.items, definition, frame);
     }
 
     if (self._when_defined.fetchRemove(name)) |entry| {
@@ -247,7 +242,7 @@ pub fn upgradeCustomElement(custom: *Custom, definition: *CustomElementDefinitio
         log.debug(.js, "custom element upgrade", .{ .name = definition.name, .err = err });
         upgradeFailed(custom);
         if (try_catch.thrown()) |thrown| {
-            frame.window.reportException(thrown, frame) catch {};
+            frame.window.reportException(thrown) catch {};
         }
         return error.CustomElementUpgradeFailed;
     };
@@ -261,7 +256,7 @@ pub fn upgradeCustomElement(custom: *Custom, definition: *CustomElementDefinitio
             .local = local,
             .handle = local.isolate.createTypeError("custom element constructor must return the upgraded element"),
         };
-        frame.window.reportError(exc, frame) catch {};
+        frame.window.reportError(exc) catch {};
         return error.CustomElementUpgradeFailed;
     }
 

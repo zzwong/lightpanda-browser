@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const URL = @import("../browser/URL.zig");
 const Config = @import("../Config.zig");
 const sys_net = @import("../sys/net.zig");
+const brotli = @import("../sys/brotli.zig");
 const libcurl = @import("../sys/libcurl.zig");
 const crypto = @import("../sys/libcrypto.zig");
 
@@ -560,8 +561,8 @@ pub const Connection = struct {
 
         // compression, don't remove this. CloudFront will send gzip content
         // even if we don't support it, and then it won't be decompressed.
-        // empty string means: use whatever's available
-        try libcurl.curl_easy_setopt(self._easy, .accept_encoding, "");
+        // Same list/order as Chrome.
+        try libcurl.curl_easy_setopt(self._easy, .accept_encoding, "gzip, deflate, br, zstd");
 
         if (comptime lp.IS_TEST) {
             try libcurl.curl_easy_setopt(self._easy, .connect_to, test_connect_to);
@@ -576,27 +577,12 @@ pub const Connection = struct {
         }
 
         // TLS.
+        try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_function, sslCtxCallback);
         if (config.tlsVerifyHost()) {
-            // Provide certificate store to connection's SSL_CTX.
-            try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_function, &(struct {
-                fn wrap(
-                    _: *libcurl.Curl,
-                    raw_ssl_ctx: *anyopaque,
-                    raw_x509_store: *anyopaque,
-                ) callconv(.c) libcurl.CurlCode {
-                    const ssl_ctx: *crypto.SSL_CTX = @ptrCast(raw_ssl_ctx);
-                    const store: *crypto.X509_STORE = @ptrCast(raw_x509_store);
-
-                    const result = crypto.SSL_CTX_set1_verify_cert_store(ssl_ctx, store);
-                    if (result != 1) {
-                        return libcurl.CURLE.ABORTED_BY_CALLBACK;
-                    }
-                    return libcurl.CURLE.OK;
-                }
-            }).wrap);
-            // Pass our store to CURLOPT_SSL_CTX_FUNCTION.
             try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_data, certificates.store);
         } else {
+            // No store: if CDP turns verification back on, curl keeps its defaults.
+            try libcurl.curl_easy_setopt(self._easy, .ssl_ctx_data, null);
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_host, false);
             try libcurl.curl_easy_setopt(self._easy, .ssl_verify_peer, false);
 
@@ -628,6 +614,43 @@ pub const Connection = struct {
             try libcurl.curl_easy_setopt(self._easy, .opensocket_function, opensocketCallback);
             try libcurl.curl_easy_setopt(self._easy, .opensocket_data, @constCast(filter));
         }
+    }
+
+    // Runs for every new TLS connection. `data` is our X509_STORE or null when
+    // verification is off
+    fn sslCtxCallback(_: *libcurl.Curl, raw_ssl_ctx: *anyopaque, data: ?*anyopaque) callconv(.c) libcurl.CurlCode {
+        const ssl_ctx: *crypto.SSL_CTX = @ptrCast(raw_ssl_ctx);
+        if (data) |raw_store| {
+            const store: *crypto.X509_STORE = @ptrCast(raw_store);
+            if (crypto.SSL_CTX_set1_verify_cert_store(ssl_ctx, store) != 1) {
+                return libcurl.CURLE.ABORTED_BY_CALLBACK;
+            }
+        }
+
+        // keeps servers from breaking on values they don't know.
+        crypto.SSL_CTX_set_grease_enabled(ssl_ctx, 1);
+
+        // the server's chain arrives brotli-compressed
+        if (crypto.SSL_CTX_add_cert_compression_alg(ssl_ctx, cert_compression_brotli, null, decompressCertBrotli) != 1) {
+            return libcurl.CURLE.ABORTED_BY_CALLBACK;
+        }
+        return libcurl.CURLE.OK;
+    }
+
+    const cert_compression_brotli: u16 = 2;
+
+    // BoringSSL has already capped uncompressed_len at max_cert_list.
+    fn decompressCertBrotli(_: *crypto.SSL, out: **crypto.CRYPTO_BUFFER, uncompressed_len: usize, in: [*]const u8, in_len: usize) callconv(.c) c_int {
+        var buf: [*]u8 = undefined;
+        const decompressed = crypto.CRYPTO_BUFFER_alloc(&buf, uncompressed_len) orelse return 0;
+
+        var len = uncompressed_len;
+        if (brotli.BrotliDecoderDecompress(in_len, in, &len, buf) != .success or len != uncompressed_len) {
+            crypto.CRYPTO_BUFFER_free(decompressed);
+            return 0;
+        }
+        out.* = decompressed;
+        return 1;
     }
 
     fn discardBody(_: [*]const u8, count: usize, len: usize, _: ?*anyopaque) callconv(.c) usize {
@@ -895,7 +918,8 @@ pub const Handles = struct {
         const multi = libcurl.curl_multi_init() orelse return error.FailedToInitializeMulti;
         errdefer libcurl.curl_multi_cleanup(multi) catch {};
 
-        try libcurl.curl_multi_setopt(multi, .max_host_connections, config.httpMaxHostOpen());
+        const handles: Handles = .{ .multi = multi };
+        try handles.setMaxHostOpen(config.httpMaxHostOpen());
         // --http-max-concurrent is dynamic (based on --cdp-max-connections in
         // serve), so we don't want this to be based on that, since it could
         // result in an unexpected large # of keepalive connection. Instead, we
@@ -903,7 +927,11 @@ pub const Handles = struct {
         // was fixed (and it seemed to be safe/work well, so why mess with it?)
         try libcurl.curl_multi_setopt(multi, .max_connects, 160);
 
-        return .{ .multi = multi };
+        return handles;
+    }
+
+    pub fn setMaxHostOpen(self: *const Handles, max: usize) !void {
+        try libcurl.curl_multi_setopt(self.multi, .max_host_connections, max);
     }
 
     pub fn deinit(self: *Handles) void {
@@ -1085,6 +1113,8 @@ pub const ErrorReason = enum {
     robots_blocked,
     robots_unreachable,
     bot_challenge,
+    // Network.emulateNetworkConditions' offline
+    offline,
     other,
 };
 
@@ -1116,6 +1146,7 @@ pub fn errorReason(err: anyerror) ErrorReason {
         error.RobotsBlocked => .robots_blocked,
         error.RobotsUnreachable => .robots_unreachable,
         error.BotChallenge => .bot_challenge,
+        error.InternetDisconnected => .offline,
         else => .other,
     };
 }
@@ -1151,6 +1182,12 @@ fn makeSockAddrV4(ip: [4]u8) libcurl.CurlSockAddr {
 }
 
 const testing = @import("../testing.zig");
+
+test "errorReason" {
+    try testing.expectEqual(ErrorReason.offline, errorReason(error.InternetDisconnected));
+    try testing.expectEqual(ErrorReason.robots_blocked, errorReason(error.RobotsBlocked));
+    try testing.expectEqual(ErrorReason.other, errorReason(error.UrlBlocked));
+}
 
 test "isBadPort" {
     for ([_]u16{ 1, 22, 25, 143, 6697, 10080 }) |port| {

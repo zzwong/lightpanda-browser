@@ -163,10 +163,15 @@ fn getClosed(self: *const Window) bool {
 }
 
 pub fn getName(self: *const Window) []const u8 {
+    if (self._frame.get() == null) {
+        // A window without a browsing context has no name
+        return "";
+    }
     return self._name;
 }
 
-pub fn setName(self: *Window, name: []const u8, frame: *Frame) !void {
+pub fn setName(self: *Window, name: []const u8) !void {
+    const frame = self._frame.get() orelse return;
     // Store in the Page's frame arena so the slice outlives any call_arena.
     self._name = try frame.page_arena.dupe(u8, name);
 }
@@ -273,6 +278,10 @@ fn getNavigator(self: *Window) *Navigator {
     return &self._navigator;
 }
 
+fn setClientInformation(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "clientInformation");
+}
+
 fn getScheduler(self: *Window) *Scheduler {
     return &self._scheduler;
 }
@@ -318,7 +327,6 @@ fn setPerformance(self: *Window, value: js.Value) void {
     self.replaceGlobalProperty(value, "performance");
 }
 
-/// As in Chrome, null for a window without a browsing context.
 fn bucketForOrigin(self: *Window) ?*storage.Bucket {
     const frame = self._frame.get() orelse return null;
     return frame._session.storage_shed.getOrPut(
@@ -337,7 +345,8 @@ fn getSessionStorage(self: *Window) ?*storage.Lookup {
     return &bucket.session;
 }
 
-fn getCookieStore(self: *Window, exec: *Execution) !*CookieStore {
+fn getCookieStore(self: *Window) !?*CookieStore {
+    const exec = self.execution() orelse return null;
     if (self._cookie_store) |cs| {
         return cs;
     }
@@ -358,6 +367,9 @@ fn getIndexedDB(self: *Window, exec: *Execution) !*idb.IDBFactory {
 }
 
 fn getCaches(self: *Window, exec: *Execution) !*CacheStorage {
+    if (self._frame.get() == null) {
+        return error.SecurityError;
+    }
     if (self._caches) |c| {
         return c;
     }
@@ -449,11 +461,29 @@ pub fn reflectingHandlerAccessor(comptime T: type, comptime typ: []const u8) js.
     return js.Bridge(T).accessor(H.get, H.set, .{});
 }
 
-pub fn fetch(_: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *const js.Execution) !js.Promise {
-    return Fetch.init(input, options, exec);
+pub fn fetch(self: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *Execution) !js.Promise {
+    const target = self.realm(exec) orelse return exec.js.typeError("The global scope is shutting down");
+    const local = exec.js.local.?;
+    if (target == exec) {
+        return Fetch.init(input, options, local, exec);
+    }
+
+    // A promise of the running realm would never settle if that realm went
+    // away before the response.
+    const promise = blk: {
+        var ls: js.Local.Scope = undefined;
+        target.js.localScope(&ls);
+        defer ls.deinit();
+        const promise = try Fetch.init(input, options, &ls.local, target);
+        break :blk try promise.persist();
+    };
+    defer promise.release();
+    return local.toLocal(promise);
 }
 
-pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), exec: *js.Execution) !u32 {
+pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), running: *Execution) !u32 {
+    // Like Chrome, a window without a browsing context schedules nothing.
+    const exec = self.realm(running) orelse return 0;
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = false,
@@ -462,7 +492,8 @@ pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, 
     });
 }
 
-pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), exec: *js.Execution) !u32 {
+pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), running: *Execution) !u32 {
+    const exec = self.realm(running) orelse return 0;
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
         .repeat = true,
@@ -471,7 +502,8 @@ pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32,
     });
 }
 
-pub fn requestAnimationFrame(self: *Window, cb: js.Function.Global, exec: *js.Execution) !u32 {
+pub fn requestAnimationFrame(self: *Window, cb: js.Function.Global, running: *Execution) !u32 {
+    const exec = self.realm(running) orelse return 0;
     return self._timers.schedule(exec, cb, 5, .{
         .repeat = false,
         .params = &.{},
@@ -499,7 +531,8 @@ pub fn cancelAnimationFrame(self: *Window, id: u32) void {
 const RequestIdleCallbackOpts = struct {
     timeout: ?u32 = null,
 };
-pub fn requestIdleCallback(self: *Window, cb: js.Function.Global, opts_: ?RequestIdleCallbackOpts, exec: *js.Execution) !u32 {
+pub fn requestIdleCallback(self: *Window, cb: js.Function.Global, opts_: ?RequestIdleCallbackOpts, running: *Execution) !u32 {
+    const exec = self.realm(running) orelse return 0;
     const opts = opts_ orelse RequestIdleCallbackOpts{};
     return self._timers.schedule(exec, cb, opts.timeout orelse 50, .{
         .mode = .idle,
@@ -516,47 +549,45 @@ fn cancelIdleCallback(self: *Window, id: u32) void {
 
 // JS's reportError(e), and any exception without a throw site to read: the
 // location comes from the value (see js.Thrown.errorLocation).
-pub fn reportError(self: *Window, err: js.Value, frame: *Frame) !void {
-    return self.reportException(.{ .value = err }, frame);
+pub fn reportError(self: *Window, err: js.Value) !void {
+    return self.reportException(.{ .value = err });
 }
 
-// HTML's "report an exception".
+// HTML's "report an exception", on this window whoever calls (a borrowed
+// reportError included); a no-op once the window's frame is gone.
 // https://html.spec.whatwg.org/multipage/webappapis.html#muted-errors
 // When muted, the page only sees "Script error.", with no location or error
 // object. Our log and the CDP notification still get the real details.
-pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
+pub fn reportException(self: *Window, thrown: js.Thrown) !void {
+    const frame = self._frame.get() orelse return;
     const err = thrown.value;
 
-    // Per spec's "in error reporting mode": an exception thrown while an
-    // error is being reported (e.g. by an "error" listener) is not reported
-    // again, which would otherwise recurse without bound.
-    if (self._reporting_error) {
-        return;
-    }
-
-    // Reporting calls back into Zig (e.g. a DOMException's message accessor).
-    // At call_depth 0 that call resets the call_arena, which the code reporting
-    // the error may still be using (e.g. a dispatch's snapshot of its targets).
+    // Reporting calls back into Zig (e.g. a DOMException's message accessor,
+    // or an "error" listener). At call_depth 0 that call resets the
+    // call_arena, which holds the location below and may hold the reporting
+    // code's own data (e.g. a dispatch's snapshot of its targets).
     const call_depth = frame.js.call_depth;
     frame.js.call_depth = call_depth + 1;
     defer frame.js.call_depth = call_depth;
 
     const message = err.toStringSlice() catch "Unknown error";
+    const location = thrown.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
 
     frame.page.recordJsError(error.JsException);
     frame.page.status.noteException(message);
 
-    const location = thrown.errorLocation(frame.call_arena) catch js.Value.ErrorLocation{};
+    // Per spec's "in error reporting mode": an exception thrown while an
+    // error is being reported (e.g. by an "error" listener) fires no second
+    // "error" event, which would otherwise recurse without bound. It is still
+    // uncaught: Chrome logs it and sends Runtime.exceptionThrown.
+    if (self._reporting_error) {
+        uncaught(err, message, location, frame);
+        return;
+    }
 
     const target = self.asEventTarget();
     if (!frame._event_manager.hasDirectListeners(target, "error")) {
-        log.warn(.page_error, "uncaught exception", .{
-            .message = message,
-            .url = location.url,
-            .line = location.line,
-            .column = location.column,
-        });
-        notifyExceptionThrown(err, location, .exception, frame);
+        uncaught(err, message, location, frame);
         return;
     }
 
@@ -593,14 +624,18 @@ pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
 
     if (!event._prevent_default) {
         // From err and location, not error_event, which may be muted.
-        log.warn(.page_error, "uncaught exception", .{
-            .message = message,
-            .url = location.url,
-            .line = location.line,
-            .column = location.column,
-        });
-        notifyExceptionThrown(err, location, .exception, frame);
+        uncaught(err, message, location, frame);
     }
+}
+
+fn uncaught(err: js.Value, message: []const u8, location: js.Value.ErrorLocation, frame: *Frame) void {
+    log.warn(.page_error, "uncaught exception", .{
+        .message = message,
+        .url = location.url,
+        .line = location.line,
+        .column = location.column,
+    });
+    notifyExceptionThrown(err, location, .exception, frame);
 }
 
 // An error event (or unhandledrejection event) left uncancelled leaves the
@@ -609,15 +644,16 @@ pub fn reportException(self: *Window, thrown: js.Thrown, frame: *Frame) !void {
 pub fn notifyExceptionThrown(err: js.Value, location: js.Value.ErrorLocation, kind: @FieldType(Notification.ExceptionThrown, "kind"), frame: *Frame) void {
     frame._session.notification.dispatch(.exception_thrown, &.{
         .frame_id = frame._frame_id,
-        .timestamp = lp.datetime.timestamp(.boot),
+        // Runtime.Timestamp: milliseconds since the epoch.
+        .timestamp = lp.datetime.milliTimestamp(.real),
         .value = err,
         .location = location,
         .kind = kind,
     });
 }
 
-pub fn matchMedia(_: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
-    return MediaQueryList.init(query, frame);
+pub fn matchMedia(self: *const Window, query: []const u8, frame: *Frame) !*MediaQueryList {
+    return MediaQueryList.init(query, self._frame, frame);
 }
 
 pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleProperties {
@@ -645,6 +681,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
 //     navigates the existing popup instead of spawning a new one.
 //   * `url` empty or missing opens about:blank.
 pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?[]const u8, frame: *Frame) !?Access {
+    const self_frame = self._frame.get() orelse return null;
     const raw_url = url_ orelse "";
     const target = target_ orelse "";
     const features = features_ orelse "";
@@ -659,12 +696,13 @@ pub fn open(self: *Window, url_: ?[]const u8, target_: ?[]const u8, features_: ?
         };
     }
 
-    // _self / _parent / _top navigate the current browsing context.
+    // _self / _parent / _top are relative to this window. The URL and the
+    // referrer are the caller's.
     if (std.ascii.eqlIgnoreCase(target, "_self") or
         std.ascii.eqlIgnoreCase(target, "_parent") or
         std.ascii.eqlIgnoreCase(target, "_top"))
     {
-        const nav_target = switch (frame.resolveTargetFrame(target)) {
+        const nav_target = switch (self_frame.resolveTargetFrame(target)) {
             .frame => |f| f,
             .blank => unreachable,
         };
@@ -732,12 +770,53 @@ pub fn close(self: *Window) void {
     frame._session.closePopup(page) catch @panic("OOM");
 }
 
+// Fires `offline` or `online` at the frame's window, synchronously:
+// navigator.onLine changed (see Session.setOffline). Nothing for a window that
+// was closed or removed.
+pub fn fireOnlineChange(frame: *Frame, offline: bool) !void {
+    return fireSimpleEvent(frame, if (offline) "offline" else "online", "online change");
+}
+
+fn fireSimpleEvent(frame: *Frame, name: []const u8, comptime context: []const u8) !void {
+    if (frame.window._closed) {
+        return;
+    }
+    const target = frame.window.asEventTarget();
+    if (frame._event_manager.hasDirectListeners(target, name)) {
+        const event = try Event.initTrusted(.wrap(name), .{}, frame.page);
+        try frame._event_manager.dispatchDirect(target, event, .{ .context = context });
+    }
+}
+
 pub fn focus(_: *Window) void {}
 pub fn blur(_: *Window) void {}
 
 pub fn stop(self: *Window) void {
     const frame = self._frame.get() orelse return;
     frame.stopLoading();
+}
+
+fn print(self: *Window) !void {
+    const frame = self._frame.get() orelse return;
+    if (frame._print_state == .printing) {
+        return;
+    }
+    if (frame.isCompletelyLoaded() == false) {
+        // Frame._documentIsComplete does it, once, however many calls there were.
+        frame._print_state = .requested;
+        return;
+    }
+    return firePrintEvents(frame);
+}
+
+// There's nothing to print to. Pages see what they'd see from a user who
+// dismisses the print dialog: many wait for afterprint to clean up or close.
+pub fn firePrintEvents(frame: *Frame) !void {
+    frame._print_state = .printing;
+    defer frame._print_state = .idle;
+
+    try fireSimpleEvent(frame, "beforeprint", "before print");
+    try fireSimpleEvent(frame, "afterprint", "after print");
 }
 
 // postMessage(message, targetOrigin, transfer) or postMessage(message, options).
@@ -770,7 +849,7 @@ pub fn postMessage(self: *Window, message: js.Value, target_origin_or_options: ?
 
     const ports = try MessagePort.transferList(transfer_arg);
 
-    const arena = try target_frame.getArena(.medium, "Window.postMessage");
+    const arena = try target_frame.getArena("Window.postMessage");
     errdefer arena.release();
 
     // Clone the message into the target window's realm now: the receiver gets
@@ -934,19 +1013,20 @@ pub fn getScrollY(self: *const Window) u32 {
     return self._scroll_pos.y;
 }
 
-pub fn getInnerWidth(self: *const Window, frame: *Frame) u32 {
-    return self.iframeViewport(.width) orelse frame.page.getViewport().width;
+pub fn getInnerWidth(self: *const Window) u32 {
+    const frame = self._frame.get() orelse return 0;
+    return iframeViewport(frame, .width) orelse frame.page.getViewport().width;
 }
 
 // Faux-layout viewport height, used to decide whether an element is already
 // within view (e.g. scrollIntoViewIfNeeded).
-pub fn getInnerHeight(self: *const Window, frame: *Frame) u32 {
-    return self.iframeViewport(.height) orelse frame.page.getViewport().height;
+pub fn getInnerHeight(self: *const Window) u32 {
+    const frame = self._frame.get() orelse return 0;
+    return iframeViewport(frame, .height) orelse frame.page.getViewport().height;
 }
 
 // The viewport of a window inside an iframe is the iframe's box.
-fn iframeViewport(self: *const Window, comptime axis: Element.Axis) ?u32 {
-    const frame = self._frame.get() orelse return 0;
+fn iframeViewport(frame: *const Frame, comptime axis: Element.Axis) ?u32 {
     const iframe = frame.iframe orelse return null;
     const parent = frame.parent orelse return null;
     const el = iframe.asElement();
@@ -957,17 +1037,20 @@ fn iframeViewport(self: *const Window, comptime axis: Element.Axis) ?u32 {
     return std.math.lossyCast(u32, el.boxAxis(parent, axis));
 }
 
-fn getDevicePixelRatio(_: *const Window, frame: *Frame) f32 {
+fn getDevicePixelRatio(self: *const Window) f32 {
+    const frame = self._frame.get() orelse return 0;
     return frame.page.getViewport().scale;
 }
 
 // There is no window frame around the viewport and no window position on a
 // screen, so the outer size is the viewport and the position is 0.
-fn getOuterWidth(_: *const Window, frame: *Frame) u32 {
+fn getOuterWidth(self: *const Window) u32 {
+    const frame = self._frame.get() orelse return 0;
     return frame.page.getViewport().width;
 }
 
-fn getOuterHeight(_: *const Window, frame: *Frame) u32 {
+fn getOuterHeight(self: *const Window) u32 {
+    const frame = self._frame.get() orelse return 0;
     return frame.page.getViewport().height;
 }
 
@@ -975,12 +1058,12 @@ fn getScreenPosition(_: *const Window) i32 {
     return 0;
 }
 
-pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Frame) !void {
+pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32) !void {
     const o = opts.offsets(y);
     const target = self._frame.get() orelse return;
     const size = target.document.scrollSize();
-    const max_x = scrollLimit(size.width, self.getInnerWidth(target));
-    const max_y = scrollLimit(size.height, self.getInnerHeight(target));
+    const max_x = scrollLimit(size.width, self.getInnerWidth());
+    const max_y = scrollLimit(size.height, self.getInnerHeight());
     const new_x: u32 = if (o.left) |left| @min(@as(u32, @intCast(@max(0, left))), max_x) else self._scroll_pos.x;
     const new_y: u32 = if (o.top) |top| @min(@as(u32, @intCast(@max(0, top))), max_y) else self._scroll_pos.y;
 
@@ -995,8 +1078,8 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
 
     // We dispatch scroll event asynchronously after 10ms. So we can throttle
     // them.
-    try frame.js.scheduler.add(
-        frame,
+    try target.js.scheduler.add(
+        target,
         struct {
             fn dispatch(_frame: *anyopaque) anyerror!?u32 {
                 const f: *Frame = @ptrCast(@alignCast(_frame));
@@ -1018,8 +1101,8 @@ pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Fram
         .{ .blocks_done = false },
     );
     // We dispatch scrollend event asynchronously after 20ms.
-    try frame.js.scheduler.add(
-        frame,
+    try target.js.scheduler.add(
+        target,
         struct {
             fn dispatch(_frame: *anyopaque) anyerror!?u32 {
                 const f: *Frame = @ptrCast(@alignCast(_frame));
@@ -1050,13 +1133,13 @@ fn scrollLimit(size: f64, visible: u32) u32 {
     return @intFromFloat(std.math.clamp(limit, 0, std.math.maxInt(u32)));
 }
 
-pub fn scrollBy(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Frame) !void {
+pub fn scrollBy(self: *Window, opts: Element.ScrollToOpts, y: ?i32) !void {
     const o = opts.offsets(y);
     // The viewport has no honest extent, so a stored offset can sit above
     // maxInt(i32): widen before saturating back down.
     const absx: i32 = @intCast(@min(@as(i64, self._scroll_pos.x) + (o.left orelse 0), std.math.maxInt(i32)));
     const absy: i32 = @intCast(@min(@as(i64, self._scroll_pos.y) + (o.top orelse 0), std.math.maxInt(i32)));
-    return self.scrollTo(.{ .x = absx }, absy, frame);
+    return self.scrollTo(.{ .x = absx }, absy);
 }
 
 // only exposed when the binary is built with the -Dwpt_extensions flag
@@ -1096,6 +1179,25 @@ fn replaceGlobalProperty(self: *Window, value: js.Value, comptime name: []const 
     const frame = self._frame.get() orelse return;
     const global = frame.js.globalObject(value.local);
     _ = global.defineOwnProperty(name, value, 0);
+}
+
+// The execution of this window's realm: not the running one when a method is
+// borrowed from another window. Null once the window has no browsing context.
+fn execution(self: *const Window) ?*Execution {
+    const ctx = self._frame.js() orelse return null;
+    return &ctx.execution;
+}
+
+// Where a method called on this window does its work.
+fn realm(self: *const Window, running: *Execution) ?*Execution {
+    const frame = self._frame.get() orelse return null;
+    if (frame == running.js.global.frame) {
+        // Use the running frame. This is the common case AND the uncommon case
+        // where it's an IsolatedWorld for the same frame
+        return running;
+    }
+    // This is a different frame
+    return self.execution();
 }
 
 pub const Access = union(enum) {
@@ -1235,6 +1337,7 @@ pub const JsApi = struct {
     pub const window = bridge.accessor(Window.getWindow, null, .{});
     pub const parent = bridge.accessor(Window.getParent, Window.setParent, .{});
     pub const navigator = bridge.accessor(Window.getNavigator, null, .{});
+    pub const clientInformation = bridge.accessor(Window.getNavigator, Window.setClientInformation, .{});
     pub const scheduler = bridge.accessor(Window.getScheduler, null, .{});
     pub const screen = bridge.accessor(Window.getScreen, Window.setScreen, .{});
     pub const visualViewport = bridge.accessor(Window.getVisualViewport, Window.setVisualViewport, .{});
@@ -1420,9 +1523,13 @@ pub const JsApi = struct {
     pub const focus = bridge.function(Window.focus, .{});
     pub const blur = bridge.function(Window.blur, .{});
     pub const stop = bridge.function(Window.stop, .{});
+    pub const print = bridge.function(Window.print, .{});
 
     pub const alert = bridge.function(struct {
-        fn alert(_: *const Window, message: ?[]const u8, frame: *Frame) void {
+        fn alert(win: *const Window, message: ?[]const u8) void {
+            // Return value is void; we still pop a pre-armed response so the
+            // CDP client's pre-arm doesn't leak across to the next dialog.
+            const frame = win._frame.get() orelse return;
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
                 .frame_id = frame._frame_id,
@@ -1431,12 +1538,17 @@ pub const JsApi = struct {
                 .dialog_type = "alert",
                 .response = &response,
             });
-            // Return value is void; we still pop a pre-armed response so the
-            // CDP client's pre-arm doesn't leak across to the next dialog.
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "alert",
+                .result = response.accept,
+                .user_input = null,
+            });
         }
     }.alert, .{});
     pub const confirm = bridge.function(struct {
-        fn confirm(_: *const Window, message: ?[]const u8, frame: *Frame) bool {
+        fn confirm(win: *const Window, message: ?[]const u8) bool {
+            const frame = win._frame.get() orelse return false;
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
                 .frame_id = frame._frame_id,
@@ -1445,11 +1557,18 @@ pub const JsApi = struct {
                 .dialog_type = "confirm",
                 .response = &response,
             });
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "confirm",
+                .result = response.accept,
+                .user_input = null,
+            });
             return response.accept;
         }
     }.confirm, .{});
     pub const prompt = bridge.function(struct {
-        fn prompt(_: *const Window, message: ?[]const u8, default_text: ?[]const u8, frame: *Frame) ?[]const u8 {
+        fn prompt(win: *const Window, message: ?[]const u8, default_text: ?[]const u8) ?[]const u8 {
+            const frame = win._frame.get() orelse return null;
             var response: Notification.DialogResponse = .{};
             frame._session.notification.dispatch(.javascript_dialog_opening, &.{
                 .frame_id = frame._frame_id,
@@ -1458,13 +1577,19 @@ pub const JsApi = struct {
                 .dialog_type = "prompt",
                 .response = &response,
             });
-            if (!response.accept) return null;
             // Pre-armed promptText wins when present. Otherwise fall back to
             // the dialog's defaultText (second arg to window.prompt) — Chrome's
             // accept-without-typing behavior. If both are absent, return ""
             // per CDP spec
             // (https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog).
-            return response.prompt_text orelse default_text orelse "";
+            const input: ?[]const u8 = if (response.accept) response.prompt_text orelse default_text orelse "" else null;
+            frame._session.notification.dispatch(.javascript_dialog_closed, &.{
+                .frame_id = frame._frame_id,
+                .dialog_type = "prompt",
+                .result = response.accept,
+                .user_input = input,
+            });
+            return input;
         }
     }.prompt, .{});
 

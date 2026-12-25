@@ -209,19 +209,15 @@ pub fn enqueueConnectedCallbackOnElement(comptime from_parser: bool, element: *E
                 return;
             }
 
-            {
-                // a document without a browsing context (DOMParser et al.) has
-                // no custom element.
-                const document = element.asNode().ownerDocument(frame) orelse return;
-                if (document._frame == null) {
-                    return;
-                }
-            }
+            // The registry is the document's, which might not be the caller's
+            // (e.g. iframe.contentDocument.body.append(el)). A document without
+            // a browsing context (DOMParser et al.) has no custom element.
+            const document = element.asNode().ownerDocument(frame) orelse return;
+            const realm = document._frame orelse return;
 
             const name = custom._tag_name.str();
-            if (frame.window._custom_elements._definitions.get(name)) |definition| {
-                const CustomElementRegistry = @import("../../CustomElementRegistry.zig");
-                CustomElementRegistry.upgradeCustomElement(custom, definition, frame) catch {};
+            if (realm.window._custom_elements._definitions.get(name)) |definition| {
+                try frame._ce_reactions.enqueueUpgrade(frame, custom, definition);
                 return;
             }
 
@@ -300,6 +296,19 @@ pub fn enqueueDisconnectedCallbackOnElement(element: *Element, frame: *Frame) vo
     };
 }
 
+// Enqueues the disconnected + connected pair of an element that was moved
+// while connected, then those of its shadow tree.
+pub fn enqueueReconnectedCallbacksOnElement(element: *Element, frame: *Frame) error{OutOfMemory}!void {
+    enqueueDisconnectedCallbackOnElement(element, frame);
+    try enqueueConnectedCallbackOnElement(false, element, frame);
+
+    const shadow_root = element.hostedShadowRoot(frame) orelse return;
+    var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow_root.asNode(), .{});
+    while (tw.next()) |el| {
+        try enqueueReconnectedCallbacksOnElement(el, frame);
+    }
+}
+
 // Enqueues an atomic-move reaction (moveBefore). Unlike connect/disconnect there
 // is no dedup state to flip: a move always fires, and the element's connected
 // state is unchanged by the move. The element's shadow tree (if any) always
@@ -373,6 +382,11 @@ pub fn fireReaction(reaction: Reaction, frame: *Frame) void {
             // queue on the caller's frame, which might not be the element's
             // (e.g. iframe.contentDocument.body.innerHTML = '....')
             const owner = u.element.asNode().ownerFrame(frame) orelse frame;
+            // The reactions the upgrade queues (attributeChanged, connected)
+            // are this element's: they fire right after its constructor,
+            // before the next element's reactions.
+            const checkpoint = owner._ce_reactions.push();
+            defer owner._ce_reactions.popAndInvoke(checkpoint, owner);
             CustomElementRegistry.upgradeCustomElement(u.element, u.definition, owner) catch {};
         },
         .connected => |el| {
@@ -460,9 +474,63 @@ pub fn upgradeBuiltIns(definition: *CustomElementDefinition, frame: *Frame) !voi
             try candidates.append(frame.call_arena, element);
         }
     }
-    for (candidates.items) |element| {
-        _ = frame._undefined_builtins.swapRemove(element);
-        try upgradeBuiltIn(element, definition, frame);
+    try upgradeCandidates(candidates.items, definition, frame);
+}
+
+/// https://html.spec.whatwg.org/#dom-customelementregistry-define
+/// Upgrades in shadow-including tree order, one element at a time: each
+/// element's callbacks run before the next element is constructed.
+pub fn upgradeCandidates(candidates: []*Element, definition: *CustomElementDefinition, frame: *Frame) !void {
+    if (candidates.len > 1) {
+        try sortInTreeOrder(candidates, frame);
+    }
+    for (candidates) |element| {
+        const ce_checkpoint = frame._ce_reactions.push();
+        defer frame._ce_reactions.popAndInvoke(ce_checkpoint, frame);
+
+        // an earlier constructor might have upgraded it already
+        if (element.is(Custom)) |custom| {
+            if (custom._definition != null or custom._upgrade_failed) continue;
+            const CustomElementRegistry = @import("../../CustomElementRegistry.zig");
+            CustomElementRegistry.upgradeCustomElement(custom, definition, frame) catch {};
+        } else if (frame._undefined_builtins.swapRemove(element)) {
+            try upgradeBuiltIn(element, definition, frame);
+        }
+    }
+}
+
+// One shadow-including walk of the document: an element, then its shadow
+// tree, then its children. Candidates in another document go last.
+fn sortInTreeOrder(candidates: []*Element, frame: *Frame) !void {
+    var pending: std.AutoArrayHashMapUnmanaged(*Element, void) = .empty;
+    try pending.ensureTotalCapacity(frame.call_arena, candidates.len);
+    for (candidates) |element| {
+        pending.putAssumeCapacity(element, {});
+    }
+
+    // pending has them all, so candidates can be overwritten
+    var sorted: std.ArrayList(*Element) = .initBuffer(candidates);
+    collectInTreeOrder(frame.document.asNode(), &pending, &sorted, frame);
+    sorted.appendSliceAssumeCapacity(pending.keys());
+}
+
+fn collectInTreeOrder(root: *Node, pending: *std.AutoArrayHashMapUnmanaged(*Element, void), sorted: *std.ArrayList(*Element), frame: *Frame) void {
+    var tw = TreeWalker.Full.Elements.init(root, .{});
+    while (tw.next()) |element| {
+        // skip the lookup for elements that can't be a candidate
+        const maybe_candidate = element._flags.builtin_undefined or element.is(Custom) != null;
+        if (maybe_candidate and pending.swapRemove(element)) {
+            sorted.appendAssumeCapacity(element);
+            if (pending.count() == 0) {
+                return;
+            }
+        }
+        if (element.hostedShadowRoot(frame)) |shadow_root| {
+            collectInTreeOrder(shadow_root.asNode(), pending, sorted, frame);
+            if (pending.count() == 0) {
+                return;
+            }
+        }
     }
 }
 
@@ -509,9 +577,17 @@ fn upgradeBuiltIn(element: *Element, definition: *CustomElementDefinition, frame
         ls.deinit();
     };
 
-    var caught: js.TryCatch.Caught = .{};
-    _ = local.toLocal(definition.constructor).newInstance(&caught) catch |err| {
-        log.debug(.js, "custom builtin ctor", .{ .name = definition.name, .err = err, .caught = caught });
+    var try_catch: js.TryCatch = undefined;
+    try_catch.init(local);
+    defer try_catch.deinit();
+
+    _ = local.toLocal(definition.constructor).newInstanceThrow() catch |err| {
+        if (err != error.ExecutionTerminated) {
+            log.debug(.js, "custom builtin ctor", .{ .name = definition.name, .err = err });
+            if (try_catch.thrown()) |thrown| {
+                frame.window.reportException(thrown) catch {};
+            }
+        }
         return;
     };
 

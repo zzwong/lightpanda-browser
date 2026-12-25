@@ -159,13 +159,15 @@ fn emulateNetworkConditions(cmd: *CDP.Command) !void {
         uploadThroughput: f64,
     })) orelse return error.InvalidParams;
 
-    if (params.offline) {
-        return cmd.sendError(-32000, "Offline emulation is not supported", .{});
-    }
     // -1 disables a throughput limit.
     if (params.latency > 0 or params.downloadThroughput > 0 or params.uploadThroughput > 0) {
         log.debug(.not_implemented, "Network.emulateConditions", .{ .param = "throttling" });
     }
+
+    // Offline: see Session.setOffline. The windows hear it before the result,
+    // so a client that awaits the command sees the page's handlers already run.
+    const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
+    try bc.session.setOffline(params.offline);
     return cmd.sendResult(null, .{});
 }
 
@@ -509,7 +511,7 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
     // We're missing a bunch of fields, but, for now, this seems like enough
     target.emit(.network, "Network.loadingFailed", .{
         .requestId = &id.toRequestId(msg.transfer),
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp = lp.datetime.floatTimestamp(.boot),
         // Seems to be what chrome answers with. I assume it depends on the type of error?
         .type = "Ping",
         .errorText = errorText(msg.err),
@@ -546,8 +548,8 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
             null,
         .redirectHasExtraInfo = false, // TODO change after adding Network.requestWillBeSentExtraInfo
         .hasUserGesture = false,
-        .timestamp = lp.datetime.timestamp(.boot),
-        .wallTime = lp.datetime.timestamp(.real),
+        .timestamp = lp.datetime.floatTimestamp(.boot),
+        .wallTime = lp.datetime.floatTimestamp(.real),
     });
 }
 
@@ -560,7 +562,7 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
         .frameId = &id.toFrameId(req.document_frame_id orelse req.frame_id),
         .requestId = &id.toRequestId(transfer),
         .loaderId = &id.toLoaderId(req.loader_id),
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp = lp.datetime.floatTimestamp(.boot),
         .type = req.resource_type.string(),
         .response = ResponseWriter.init(arena, msg.transfer),
         .hasExtraInfo = false, // TODO change after adding Network.responseReceivedExtraInfo
@@ -570,7 +572,7 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
 pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone) !void {
     target.emit(.network, "Network.loadingFinished", .{
         .requestId = &id.toRequestId(msg.transfer),
-        .timestamp = lp.datetime.timestamp(.boot),
+        .timestamp = lp.datetime.floatTimestamp(.boot),
         .encodedDataLength = msg.encoded_data_length,
     });
 }
@@ -604,18 +606,19 @@ pub const RequestWriter = struct {
         const transfer = self.transfer;
         const request = &transfer.req;
 
+        // Like Chrome, url excludes the fragment and urlFragment carries it:
+        // clients rebuild the full URL as url + urlFragment.
+        const frag = URL.getHash(request.url);
+
         try jws.beginObject();
         {
             try jws.objectField("url");
-            try jws.write(request.url);
+            try jws.write(request.url[0 .. request.url.len - frag.len]);
         }
 
-        {
-            const frag = URL.getHash(request.url);
-            if (frag.len > 0) {
-                try jws.objectField("urlFragment");
-                try jws.write(frag);
-            }
+        if (frag.len > 0) {
+            try jws.objectField("urlFragment");
+            try jws.write(frag);
         }
 
         {
@@ -689,10 +692,12 @@ const ResponseWriter = struct {
 
     fn _jsonStringify(self: *const ResponseWriter, jws: anytype) !void {
         const transfer = self.transfer;
-        const response_url = if (transfer.res.header) |header|
+        const full_url: [:0]const u8 = if (transfer.res.header) |header|
             std.mem.span(header.url)
         else
             transfer.req.url;
+        // The fragment is never part of a fetched resource's URL.
+        const response_url = full_url[0 .. full_url.len - URL.getHash(full_url).len];
 
         try jws.beginObject();
         {
@@ -739,7 +744,7 @@ const ResponseWriter = struct {
             try jws.objectField("encodedDataLength");
             try jws.write(transfer._content_length);
             try jws.objectField("securityState");
-            try jws.write(securityState(response_url));
+            try jws.write(securityState(full_url));
         }
 
         {
@@ -842,6 +847,101 @@ test "cdp.network: errorText" {
     try testing.expectEqualSlices(u8, "net::ERR_UNSAFE_PORT", errorText(error.UnsafePort));
 }
 
+test "cdp.network: emulateNetworkConditions offline, as in Chrome" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline.html" });
+
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{ .expression = "String(navigator.onLine)" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "true" } }, .{ .id = 1 });
+
+    // Offline: the window hears it before the command returns, navigator.onLine
+    // is false, and a request fails as with no network.
+    try ctx.processMessage(.{ .id = 2, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{ .expression = "events.join() + ' ' + navigator.onLine" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "offline:true false" } }, .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Runtime.evaluate", .params = .{
+        .expression =
+        \\window.wsEvents = [];
+        \\const ws = new WebSocket('ws://127.0.0.1:9584/');
+        \\ws.onopen = () => wsEvents.push('open');
+        \\ws.onerror = () => wsEvents.push('error');
+        \\ws.onclose = (e) => wsEvents.push('close:' + e.code);
+        \\fetch('offline.html').then(() => window.fetched = 'ok', (e) => window.fetched = e.name), 1
+        ,
+    } });
+    try testing.waitForPage(bc);
+    try ctx.processMessage(.{ .id = 5, .method = "Runtime.evaluate", .params = .{ .expression = "window.fetched + ' ' + wsEvents.join()" } });
+    // A WebSocket doesn't connect either
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "TypeError error,close:1006" } }, .{ .id = 5 });
+    // We refused it, the site didn't fail
+    try testing.expectEqual(0, (try testing.firstTarget(bc)).mainFrame().?.page.status.failed.get(.fetch));
+
+    // Saying offline again changes nothing, so no second event
+    try ctx.processMessage(.{ .id = 6, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 6 });
+
+    // Back online: online fires (the onEventName handler too), requests work again
+    try ctx.processMessage(.{ .id = 7, .method = "Network.emulateNetworkConditions", .params = .{ .offline = false, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 7 });
+    try ctx.processMessage(.{ .id = 8, .method = "Runtime.evaluate", .params = .{
+        .expression = "fetch('offline.html').then((r) => window.fetched = String(r.status), (e) => window.fetched = e.name), events.join() + ' ' + navigator.onLine",
+    } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "offline:true,online:true true" } }, .{ .id = 8 });
+    try testing.waitForPage(bc);
+    try ctx.processMessage(.{ .id = 9, .method = "Runtime.evaluate", .params = .{ .expression = "window.fetched" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "200" } }, .{ .id = 9 });
+}
+
+test "cdp.network: emulateNetworkConditions offline, a handler removes an iframe" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline_frames.html" });
+    try testing.waitForPage(bc);
+
+    // a's handler removes b: b doesn't hear it
+    try ctx.processMessage(.{ .id = 1, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try ctx.processMessage(.{ .id = 2, .method = "Runtime.evaluate", .params = .{ .expression = "events.join()" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "a" } }, .{ .id = 2 });
+}
+
+test "cdp.network: emulateNetworkConditions offline, a handler opens popups" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline_popups.html" });
+    try testing.waitForPage(bc);
+
+    // A popup opened before hears it too
+    try ctx.processMessage(.{ .id = 1, .method = "Runtime.evaluate", .params = .{
+        .expression = "const w = window.open('about:blank', 'first'); w.addEventListener('offline', () => events.push('first')); 1",
+    } });
+    try testing.expectEqual(2, bc.targets.items.len);
+
+    try ctx.processMessage(.{ .id = 2, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(42, bc.targets.items.len);
+    try ctx.processMessage(.{ .id = 3, .method = "Runtime.evaluate", .params = .{ .expression = "events.join()" } });
+    try ctx.expectSentResult(.{ .result = .{ .type = "string", .value = "main,first" } }, .{ .id = 3 });
+}
+
+test "cdp.network: emulateNetworkConditions offline, a new browser context starts online" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const first = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline.html" });
+    const peer = try ctx.cdp().createBrowserContext();
+    try ctx.processMessage(.{ .id = 1, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try testing.expect(first.session.http_client.offline);
+    try testing.expect(!peer.session.http_client.offline);
+
+    ctx.cdp().disposeContext(first);
+    const fresh = try ctx.cdp().createBrowserContext();
+    try testing.expect(!fresh.session.http_client.offline);
+}
+
 test "cdp.network emulateNetworkConditions and setBypassServiceWorker" {
     testing.silenceLog(&.{.not_implemented});
     var ctx = try testing.context();
@@ -852,10 +952,15 @@ test "cdp.network emulateNetworkConditions and setBypassServiceWorker" {
     try ctx.expectSentResult(null, .{ .id = 1 });
 
     try ctx.processMessage(.{ .id = 2, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
-    try ctx.expectSentError(-32000, "Offline emulation is not supported", .{ .id = 2 });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(true, ctx.cdp().defaultContext().?.session.http_client.offline);
 
     try ctx.processMessage(.{ .id = 3, .method = "Network.setBypassServiceWorker", .params = .{ .bypass = true } });
     try ctx.expectSentResult(null, .{ .id = 3 });
+
+    try ctx.processMessage(.{ .id = 4, .method = "Network.emulateNetworkConditions", .params = .{ .offline = false, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try testing.expectEqual(false, ctx.cdp().defaultContext().?.session.http_client.offline);
 }
 
 test "cdp.network setExtraHTTPHeaders" {
@@ -1315,6 +1420,43 @@ test "cdp.Network: configured CDP ignores setCacheDisabled" {
     try testing.expect(client.cache == &cache);
 }
 
+test "cdp.Network: a new browser context starts with the cache enabled" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-CD3" });
+    const client = ctx.cdp().defaultContext().?.session.http_client;
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.setCacheDisabled", .params = .{ .cacheDisabled = true } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try testing.expect(client.cache == &Cache.noop);
+
+    // Disposes the context and creates another
+    const fresh = try ctx.loadBrowserContext(.{ .id = "BID-CD4" });
+    try testing.expect(fresh.session.http_client.cache == &fresh.session.http_client.network.cache);
+}
+
+test "cdp.Network: a new browser context restores the configured URL blocklist" {
+    const opts = &testing.base.test_config.mode.serve;
+    opts.block_urls = "*://config.test/*";
+    defer opts.block_urls = null;
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-BL1" });
+    const client = ctx.cdp().defaultContext().?.session.http_client;
+    try testing.expectEqual(true, client.blocksUrl("https://config.test/a.js"));
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.setBlockedURLs", .params = .{ .urlPatterns = &[_]HttpClient.BlockPattern{
+        .{ .urlPattern = "*://cdp.test/*", .block = true },
+    } } });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try testing.expectEqual(true, client.blocksUrl("https://cdp.test/a.js"));
+
+    const fresh = try ctx.loadBrowserContext(.{ .id = "BID-BL2" });
+    try testing.expectEqual(false, fresh.session.http_client.blocksUrl("https://cdp.test/a.js"));
+    try testing.expectEqual(true, fresh.session.http_client.blocksUrl("https://config.test/a.js"));
+}
+
 test "cdp.Network: setBlockedURLs blocks requests with inspector reason" {
     testing.silenceLog(&.{.http});
 
@@ -1491,6 +1633,83 @@ test "cdp.Network: loadingFinished reports the bytes received, not the decoded b
     }, .{ .session_id = "SID-ED" });
 }
 
+test "cdp.Network: event times are fractional seconds, as in Chrome" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-TS", .session_id = "SID-TS" });
+    const page = try bc.session.createPage();
+    const client = bc.session.http_client;
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    const before = lp.datetime.floatTimestamp(.real);
+    try client.request(.{
+        .frame_id = page.frame_id,
+        .loader_id = 1,
+        .method = .GET,
+        .url = "http://127.0.0.1:9582/raw/gzip",
+        .origin = (try testing.firstTarget(bc)).security_origin,
+        .credentials_mode = .omit,
+        .request_mode = .no_cors,
+        .resource_type = .fetch,
+        .notification = bc.session.notification,
+        .shutdown_callback = HttpClient.noopShutdown,
+    }, null);
+    // Reads the events off the socket, so they're in ctx.received.
+    try ctx.expectSentEvent("Network.loadingFinished", null, .{ .session_id = "SID-TS" });
+    const after = lp.datetime.floatTimestamp(.real);
+
+    // wallTime is the wall clock. Whole seconds would put it up to a second
+    // before the request started, and clients that match requests to
+    // commands by time would get them wrong.
+    const sent = try testing.lastSentEvent(&ctx, "Network.requestWillBeSent");
+    const wall_time = try testing.jsonFloat(sent.get("wallTime").?);
+    try testing.expect(wall_time >= before and wall_time <= after);
+
+    // timestamp is monotonic and doesn't go back during one request.
+    const received = try testing.lastSentEvent(&ctx, "Network.responseReceived");
+    const finished = try testing.lastSentEvent(&ctx, "Network.loadingFinished");
+    const t0 = try testing.jsonFloat(sent.get("timestamp").?);
+    const t1 = try testing.jsonFloat(received.get("timestamp").?);
+    const t2 = try testing.jsonFloat(finished.get("timestamp").?);
+    try testing.expect(t0 <= t1 and t1 <= t2);
+}
+
+test "cdp.Network: url excludes the fragment, which goes in urlFragment" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-UF", .session_id = "SID-UF" });
+    const page = try bc.session.createPage();
+    const client = bc.session.http_client;
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    try client.request(.{
+        .frame_id = page.frame_id,
+        .loader_id = 1,
+        .method = .GET,
+        .url = "http://127.0.0.1:9582/raw/gzip#frag",
+        .origin = (try testing.firstTarget(bc)).security_origin,
+        .credentials_mode = .omit,
+        .request_mode = .no_cors,
+        .resource_type = .fetch,
+        .notification = bc.session.notification,
+        .shutdown_callback = HttpClient.noopShutdown,
+    }, null);
+
+    // Puppeteer's request.url() is request.url + request.urlFragment.
+    try ctx.expectSentEvent("Network.requestWillBeSent", .{
+        .request = .{ .url = "http://127.0.0.1:9582/raw/gzip", .urlFragment = "#frag" },
+    }, .{ .session_id = "SID-UF" });
+    try ctx.expectSentEvent("Network.responseReceived", .{
+        .response = .{ .url = "http://127.0.0.1:9582/raw/gzip" },
+    }, .{ .session_id = "SID-UF" });
+}
+
 test "cdp.Network: POST body exposed as postData" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1651,6 +1870,37 @@ test "cdp.Network: enable maxResourceBufferSize evicts oversized bodies" {
     });
     try ctx.expectSentError(-32000, "Request content was evicted from inspector cache", .{ .id = 5 });
     try testing.expectEqual(0, target.captured_responses_size);
+}
+
+test "cdp.Network: getResponseBody returns other text types as text" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-OTT", .session_id = "SID-OTT" });
+    const page = try bc.session.createPage();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+
+    // Chrome decodes text/* and */*+json, CSV included (only navigation
+    // downloads it).
+    const cases = [_]struct { content_type: []const u8, body: []const u8, base64: bool }{
+        .{ .content_type = "application/vnd.api+json", .body = "caf\u{e9}", .base64 = false },
+        .{ .content_type = "text/yaml", .body = "caf\u{e9}", .base64 = false },
+        .{ .content_type = "text/csv", .body = "caf\u{e9}", .base64 = false },
+        .{ .content_type = "application/pdf", .body = "Y2Fmw6k=", .base64 = true },
+    };
+    for (cases, 2..) |c, msg_id| {
+        var url_buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:9582/echo_body?type={s}", .{c.content_type}, 0);
+        const request_id = try EchoDriver.runUrl(bc, page.frame_id, url, "caf\xc3\xa9", null);
+        try ctx.processMessage(.{
+            .id = msg_id,
+            .method = "Network.getResponseBody",
+            .params = .{ .requestId = &request_id },
+        });
+        try ctx.expectSentResult(.{ .body = c.body, .base64Encoded = c.base64 }, .{ .id = msg_id });
+    }
 }
 
 test "cdp.Network: getResponseBody decodes a text body from its charset" {
@@ -1918,7 +2168,7 @@ test "cdp.Network: redirect hop precedes Fetch pause and carries redirectRespons
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-REDIRECT" });
     try ctx.expectSentResult(null, .{ .id = 2 });
 
     const CallbackContext = struct {
@@ -1978,6 +2228,7 @@ test "cdp.Network: redirect hop precedes Fetch pause and carries redirectRespons
     try ctx.processMessage(.{
         .id = 3,
         .method = "Fetch.continueRequest",
+        .sessionId = "SID-REDIRECT",
         .params = .{
             .requestId = "INT-0000000001",
             .headers = &[_]HttpClient.Header{.{ .name = "x-hop", .value = "127.0.0.1:9582" }},
@@ -2006,6 +2257,7 @@ test "cdp.Network: redirect hop precedes Fetch pause and carries redirectRespons
     try ctx.processMessage(.{
         .id = 4,
         .method = "Fetch.continueRequest",
+        .sessionId = "SID-REDIRECT",
         .params = .{
             .requestId = "INT-0000000002",
             .headers = &[_]HttpClient.Header{.{ .name = "x-hop", .value = "localhost:9582" }},
@@ -2032,7 +2284,7 @@ test "cdp.Network: a fulfilled 3xx reports the redirect hop and pauses its targe
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-FULFILL" });
     try ctx.expectSentResult(null, .{ .id = 2 });
 
     const CallbackContext = struct {
@@ -2087,6 +2339,7 @@ test "cdp.Network: a fulfilled 3xx reports the redirect hop and pauses its targe
     try ctx.processMessage(.{
         .id = 3,
         .method = "Fetch.fulfillRequest",
+        .sessionId = "SID-FULFILL",
         .params = .{
             .requestId = "INT-0000000001",
             .responseCode = 302,
@@ -2113,7 +2366,7 @@ test "cdp.Network: a fulfilled 3xx reports the redirect hop and pauses its targe
     }, .{ .session_id = "SID-FULFILL" });
     try ctx.expectSentResult(null, .{ .id = 3 });
 
-    try ctx.processMessage(.{ .id = 4, .method = "Fetch.continueRequest", .params = .{ .requestId = "INT-0000000002" } });
+    try ctx.processMessage(.{ .id = 4, .method = "Fetch.continueRequest", .sessionId = "SID-FULFILL", .params = .{ .requestId = "INT-0000000002" } });
     try ctx.expectSentResult(null, .{ .id = 4 });
 
     for (0..50) |_| {

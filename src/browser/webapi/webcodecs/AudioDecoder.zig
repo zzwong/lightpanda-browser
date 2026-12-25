@@ -49,7 +49,7 @@ pub const Config = struct {
     pub fn isValid(self: Config) bool {
         if (codec.isEmptyCodec(self.codec)) return false;
         if (self.description) |d| {
-            if (codec.isDetachedBuffer(d)) return false;
+            if (d.isDetachedBufferSource()) return false;
         }
         const channels = self.numberOfChannels.value;
         const sample_rate = self.sampleRate.value;
@@ -60,7 +60,7 @@ pub const Config = struct {
 };
 
 fn init(callbacks: codec.Init, exec: *Execution) !*AudioDecoder {
-    const arena = try exec.getArena(.tiny, "AudioDecoder");
+    const arena = try exec.getArena("AudioDecoder");
     errdefer arena.release();
     return exec._factory.eventTargetWithAllocator(arena.allocator(), AudioDecoder{
         ._proto = undefined,

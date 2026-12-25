@@ -55,7 +55,7 @@ const InterceptState = fetch.InterceptState;
 
 const Target = @This();
 
-pub const max_targets = 16;
+pub const max_targets = 32;
 
 const CapturedResponse = struct {
     body: Body,
@@ -115,6 +115,11 @@ frame_id: ?u32 = null,
 // Set once the target is reported to the client: by Target.createTarget, or
 // by Target.setAutoAttach for a page created another way.
 target_id: ?[14]u8 = null,
+
+// For a popup, the target of the page that opened it
+opener_id: ?[14]u8 = null,
+// And the frame whose script opened it
+opener_frame_id: ?[14]u8 = null,
 
 // The V8 inspector context group of the page's contexts. The target's
 // sessions connect to it, so they only see this page's contexts.
@@ -177,6 +182,7 @@ extra_headers: std.ArrayList(http.Header) = .empty,
 
 intercept_state: InterceptState,
 fetch_session_id: ?[]const u8 = null,
+fetch_handle_auth: bool = false,
 
 // Request bodies retained for Network.getRequestPostData, which can be
 // called after the transfer is gone. Capped at max_post_data_size.
@@ -199,6 +205,10 @@ network_limits: network_domain.BufferLimits = .{},
 // are duplicated into self.arena so they outlive the CDP command's
 // own message arena.
 pending_dialog_response: ?Notification.DialogResponse = null,
+
+// Page.setInterceptFileChooserDialog: file inputs the user activates send
+// Page.fileChooserOpened. There's no chooser to show otherwise.
+intercept_file_chooser: bool = false,
 
 // Allocates the target. Its page is bound later, by onFrameCreated.
 pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {
@@ -224,12 +234,11 @@ pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {
 // Frees everything the target holds, its page excepted (see `close`).
 pub fn deinit(self: *Target) void {
     const allocator = self.cdp.allocator;
-    const http_client = self.session.http_client;
 
     // abort all intercepted requests: some of these might callback into the
     // page/scriptmanager. intercept_state stores ids.
-    for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-        if (http_client.findTransfer(transfer_id)) |transfer| {
+    for (self.intercept_state.pendingIntercepts()) |entry| {
+        if (entry.transfer()) |transfer| {
             transfer.abortParked(error.ClientDisconnect);
         }
     }
@@ -262,22 +271,28 @@ fn deinitIsolatedWorlds(self: *Target) void {
 // the target; shared by Target.closeTarget, Page.close and
 // Target.disposeBrowserContext.
 // Drivers settle page.close() on detachedFromTarget and drop the target
-// on targetDestroyed, so both are sent.
-// The sessions are detached and the page closed even if sending an event
-// fails: the target is freed either way, and nothing may be left pointing
-// to it.
+// on targetDestroyed, so both are sent (see `destroyed`).
+// The page is closed even if sending an event fails: the target is freed
+// either way, and nothing may be left pointing to it.
 pub fn close(self: *Target) !void {
-    const cdp = self.cdp;
-    const bc = self.bc;
     self.closing = true;
     defer {
-        bc.detachTargetSessions(self);
         if (self.pageHandle()) |handle| {
             handle.close();
         }
         self.deinitIsolatedWorlds();
         self.target_id = null;
     }
+    try self.destroyed();
+}
+
+// The page is closed or closing: tells the clients, and detaches the sessions
+// even if that fails.
+pub fn destroyed(self: *Target) !void {
+    const bc = self.bc;
+    const cdp = self.cdp;
+    defer bc.detachTargetSessions(self);
+
     if (self.target_id) |*target_id| {
         for (bc.attached_sessions.values()) |session| {
             if (session.target != self) {
@@ -324,7 +339,7 @@ pub fn findFrame(self: *const Target, frame_id: u32) ?*Frame {
 // unlinks the old page before aborting its transfers, and the failures of its
 // child frames' requests must still reach the target. Transfers with no frame
 // (e.g. a test's) go to the first target.
-fn ownsTransfer(self: *const Target, transfer: *const HttpClient.Transfer) bool {
+pub fn ownsTransfer(self: *const Target, transfer: *const HttpClient.Transfer) bool {
     const req = &transfer.req;
     if (req.root_frame_id != 0) {
         return self.frame_id == req.root_frame_id;
@@ -397,7 +412,7 @@ pub fn createIsolatedWorld(self: *Target, world_name: []const u8, grant_universa
     }
 
     const browser = &self.cdp.browser;
-    const arena = try browser.arena_pool.acquire(.small, "IsolatedWorld");
+    const arena = try browser.arena_factory.acquire("IsolatedWorld");
     errdefer arena.release();
 
     const world = try arena.create(IsolatedWorld);
@@ -575,6 +590,7 @@ pub fn fetchEnable(self: *Target, patterns: ?[]const fetch.RequestPattern, authR
     errdefer self.fetchDisable();
     try self.intercept_state.setPatterns(patterns);
     self.fetch_session_id = session_id;
+    self.fetch_handle_auth = authRequests;
     const notification = self.bc.notification;
     try notification.register(.http_request_intercept, self, onHttpRequestIntercept);
     try notification.register(.http_response_intercept, self, onHttpResponseIntercept);
@@ -587,7 +603,7 @@ pub fn fetchDisableForSession(self: *Target, session_id: []const u8) void {
     const active_session_id = self.fetch_session_id orelse return;
     if (std.mem.eql(u8, active_session_id, session_id)) {
         self.fetchDisable();
-        fetch.releaseIntercepts(self);
+        fetch.releaseIntercepts(self.cdp, self);
     }
 }
 
@@ -598,6 +614,7 @@ fn fetchDisable(self: *Target) void {
     notification.unregister(.http_request_auth_required, self);
     self.intercept_state.clearPatterns();
     self.fetch_session_id = null;
+    self.fetch_handle_auth = false;
 }
 
 pub fn lifecycleEventsEnable(self: *Target) !void {

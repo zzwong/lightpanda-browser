@@ -57,6 +57,11 @@ _http_transfer: ?*Transfer = null,
 // number of inflight requests, we can have multiple, e.g. xhr calling its own
 // send from the onload callback
 _active_requests: u8 = 0,
+// Keeps our JS object alive while a request is inflight. The identity map only
+// holds it weakly: without this, a GC could collect a request the page doesn't
+// reference, and its events would reach a new JS object, without the
+// properties the page had set on it.
+_strong_ref: ?*js.GlobalSlot = null,
 _send_flag: bool = false,
 // Bumped by every send(), so a send() that ran JS can tell whether a handler
 // called open() and send() again: _ready_state and _send_flag alone look the
@@ -128,7 +133,7 @@ const ResponseType = enum {
 };
 
 pub fn init(exec: *const Execution) !*XMLHttpRequest {
-    const arena = try exec.getPinnedArena(.large, "XMLHttpRequest");
+    const arena = try exec.getPinnedArena("XMLHttpRequest");
     errdefer arena.release();
     const self = try exec._factory.xhrEventTarget(arena.allocator(), XMLHttpRequest{
         ._exec = exec.handle(),
@@ -187,6 +192,10 @@ fn releaseSelfRef(self: *XMLHttpRequest) void {
     if (self._active_requests == 0) {
         self._arena.report();
         self.reportResponseData();
+        if (self._strong_ref) |strong_ref| {
+            self._strong_ref = null;
+            strong_ref.release();
+        }
     }
     self.releaseRef(self._exec.pageGroup());
 }
@@ -319,6 +328,12 @@ fn overrideMimeType(self: *XMLHttpRequest, mime: []const u8) !void {
     }
 }
 
+// After a loadstart handler ran: whether it ended the send() `send_id`
+// started, by abort(), or by open() (and maybe another send()).
+fn sendIsOver(self: *const XMLHttpRequest, send_id: u32) bool {
+    return self._send_id != send_id or self._ready_state != .opened or !self._send_flag;
+}
+
 pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !void {
     if (comptime lp.IS_DEBUG) {
         log.debug(.http, "XMLHttpRequest.send", .{ .url = self._url });
@@ -355,26 +370,44 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
     self._send_id +%= 1;
     const send_id = self._send_id;
 
-    // https://xhr.spec.whatwg.org/#the-send()-method step 11.5: the upload
-    // loadstart is fired from send() itself, and only for an async request.
+    // https://xhr.spec.whatwg.org/#the-send()-method steps 11.4-11.6: an
+    // async request fires loadstart from send() itself, then the upload's
+    // loadstart, before anything is fetched.
     self._upload_pending = self._async and self._request_body != null and self.hasUploadListeners();
-    if (self._upload_pending) {
-        const total = self._request_body.?.len;
-        self._upload.?._proto.dispatch(.load_start, .{ .total = total, .length_computable = total != 0 }, exec) catch |err| {
+    if (self._async) {
+        // A loadstart handler can abort() or open() again, and after open()
+        // it can send() again: that send() made the request, this one is
+        // over. Carrying on would fire the next loadstart for a request
+        // that's gone, or start a second transfer and overwrite
+        // _http_transfer, leaving the first one out of abort()'s reach.
+        self._proto.dispatch(.load_start, .{}, exec) catch |err| {
             if (self._send_id == send_id) {
                 self._send_flag = false;
             }
             return err;
         };
-        // A loadstart handler can abort() or open() again, and after open()
-        // it can send() again: that send() made the request, this one is
-        // over. Carrying on would start a second transfer and overwrite
-        // _http_transfer, leaving the first one out of abort()'s reach.
-        if (self._send_id != send_id or self._ready_state != .opened or !self._send_flag) {
+        if (self.sendIsOver(send_id)) {
             return;
+        }
+        if (self._upload_pending) {
+            const total = self._request_body.?.len;
+            self._upload.?._proto.dispatch(.load_start, .{ .total = total, .length_computable = total != 0 }, exec) catch |err| {
+                if (self._send_id == send_id) {
+                    self._send_flag = false;
+                }
+                return err;
+            };
+            if (self.sendIsOver(send_id)) {
+                return;
+            }
         }
     }
 
+    if (self._strong_ref == null) {
+        errdefer self._send_flag = false;
+        const js_obj = try exec_.js.local.?.zigValueToJs(self, .{});
+        self._strong_ref = try js.newTrackedSlot(exec_.js, js_obj.handle);
+    }
     self.acquireRef();
     self._active_requests += 1;
 
@@ -897,10 +930,6 @@ fn httpHeaderDoneCallback(transfer: *Transfer) !Transfer.HeaderResult {
         // A readystatechange handler called abort() or open().
         return .proceed;
     }
-    try self._proto.dispatch(.load_start, .{ .loaded = 0, .total = transfer.getContentLength() orelse 0 }, exec);
-    if (transfer.isAborted()) {
-        return .proceed;
-    }
     try self.stateChanged(.loading, exec);
 
     return .proceed;
@@ -1098,7 +1127,7 @@ pub const JsApi = struct {
     pub const DONE = bridge.property(@backingInt(XMLHttpRequest.ReadyState.done), .{ .template = true });
 
     pub const onreadystatechange = EventTarget.handlerAccessor(XMLHttpRequest, "readystatechange");
-    pub const upload = bridge.accessor(XMLHttpRequest.getUpload, null, .{});
+    pub const upload = bridge.accessor(XMLHttpRequest.getUpload, null, .{ .cache = .{ .internal = 1 } });
     pub const timeout = bridge.fastAccessor("_timeout", XMLHttpRequest.setTimeout);
     pub const withCredentials = bridge.fastAccessor("_with_credentials", XMLHttpRequest.setWithCredentials);
     pub const open = bridge.function(XMLHttpRequest.open, .{});
@@ -1294,4 +1323,88 @@ test "WebApi: worker XHR listeners are dropped when the XHR is freed" {
         \\fired;
     , null);
     try testing.expectEqual(0, try fired.toF64());
+}
+
+test "WebApi: a pending XHR keeps its JS object, a finished one doesn't" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    try frame.navigate("http://localhost:9582/", .{});
+    try testing.waitForFrame();
+
+    const isolate = testing.test_session.browser.env.isolate;
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\globalThis.seen = [];
+            \\for (const how of ['load', 'error', 'abort', 'resend']) {
+            \\  const xhr = new XMLHttpRequest();
+            \\  xhr.mine = how;
+            \\  xhr.onloadend = function() {
+            \\    seen.push(this.mine);
+            \\    if (this.mine !== 'resend' || this.again) return;
+            \\    this.again = true;
+            \\    this.open('GET', '/xhr');
+            \\    this.send();
+            \\  };
+            \\  xhr.open('GET', how === 'error' ? 'http://localhost:1/' : '/xhr');
+            \\  xhr.send();
+            \\  if (how === 'abort') xhr.abort();
+            \\}
+            \\{
+            \\  const xhr = new XMLHttpRequest();
+            \\  xhr.upload.mine = 'upload';
+            \\  xhr.upload.onload = function() { seen.push(this.mine); };
+            \\  xhr.onload = function() { seen.push(this.upload.mine); };
+            \\  xhr.open('POST', '/xhr');
+            \\  xhr.send('x');
+            \\}
+        , null);
+    }
+
+    // Not env.memoryPressureNotification: it skips small heaps.
+    for (0..3) |_| {
+        isolate.memoryPressureNotification(.critical);
+    }
+    try testing.waitForFrame();
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        const seen = try ls.local.exec("seen.sort().join(',')", null);
+        try testing.expectEqual("abort,error,load,resend,resend,upload,upload", try seen.toStringSlice());
+    }
+
+    // A WeakRef keeps its target for the rest of the job, hence not above.
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\globalThis.refs = [];
+            \\globalThis.done = 0;
+            \\for (let i = 0; i < 5; i++) {
+            \\  const xhr = new XMLHttpRequest();
+            \\  refs.push(new WeakRef(xhr));
+            \\  xhr.upload.mine = xhr;
+            \\  xhr.onloadend = () => done++;
+            \\  xhr.open('GET', '/xhr');
+            \\  xhr.send();
+            \\}
+        , null);
+    }
+    try testing.waitForFrame();
+
+    for (0..3) |_| {
+        isolate.memoryPressureNotification(.critical);
+    }
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const result = try ls.local.exec("done + ' done, ' + refs.filter((ref) => ref.deref()).length + ' alive'", null);
+    try testing.expectEqual("5 done, 0 alive", try result.toStringSlice());
 }

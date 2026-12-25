@@ -89,7 +89,7 @@ fn init(init_: Init, exec: *const Execution) !*AudioData {
     if (sample_rate <= 0 or frames == 0 or channels == 0) {
         return error.TypeError;
     }
-    const total_size = @as(u64, frames) * channels * format.bytesPerSample();
+    const total_size = byteSize(format, frames, channels) catch return error.TypeError;
     const data = init_.data.bytes();
     if (data.len < total_size) {
         return error.TypeError;
@@ -111,6 +111,11 @@ fn init(init_: Init, exec: *const Execution) !*AudioData {
     return self;
 }
 
+fn byteSize(format: Format, frames: u32, channels: u32) !u64 {
+    // u32 * u32 is fine, but not u32 * u32 * bytesPerSample.
+    return std.math.mul(u64, @as(u64, frames) * channels, format.bytesPerSample());
+}
+
 const Attributes = struct {
     format: Format,
     sample_rate: f32,
@@ -120,10 +125,10 @@ const Attributes = struct {
 };
 
 fn create(attributes: Attributes, data: []const u8, page: *Page) !*AudioData {
-    const arena = try page.getPinnedArena(.tiny, "AudioData");
+    const arena = try page.getPinnedArena("AudioData");
     errdefer arena.release();
 
-    const data_arena = try page.getPinnedArena(data.len, "AudioData.data");
+    const data_arena = try page.getPinnedArena("AudioData.data");
     errdefer data_arena.release();
 
     const self = try arena.create(AudioData);
@@ -402,7 +407,7 @@ pub fn structuredSerialize(self: *const AudioData, writer: *js.StructuredWriter)
     writer.writeUint32(self._number_of_frames);
     writer.writeUint32(self._number_of_channels);
     writer.writeUint64(@bitCast(self._timestamp));
-    writer.writeBytes(self._data);
+    try writer.writeBytes(self._data);
 }
 
 pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*AudioData {
@@ -412,6 +417,10 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*AudioD
     const channels = try reader.readUint32();
     const timestamp: i64 = @bitCast(try reader.readUint64());
     const data = try reader.readBytes();
+    const total_size = byteSize(format, frames, channels) catch return error.DataClone;
+    if (data.len != total_size) {
+        return error.DataClone;
+    }
     return create(.{
         .format = format,
         .sample_rate = sample_rate,

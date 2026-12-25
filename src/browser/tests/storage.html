@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta name=lp-mode content=test>
 <script src="testing.js"></script>
 <script id=local_storage>
   testing.expectEqual(localStorage, window.localStorage);
@@ -93,10 +94,12 @@
 </script>
 
 <script id="localstorage_limits">
-  localStorage.clear();
-  for (let i = 0; i < 5; i++) {
-    const v =  "v".repeat(1024 * 1024);
-    localStorage.setItem(i.toString(), v);
-  }
-  testing.expectError("QuotaExceededError", () => localStorage.setItem("last", "v"));
+  testing.diverges('chrome has its own limit', () => {
+    localStorage.clear();
+    for (let i = 0; i < 5; i++) {
+      const v =  "v".repeat(1024 * 1024);
+      localStorage.setItem(i.toString(), v);
+    }
+    testing.expectError("QuotaExceededError", () => localStorage.setItem("last", "v"));
+  });
 </script>

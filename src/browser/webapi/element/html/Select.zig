@@ -402,11 +402,8 @@ fn getOptionAt(self: *Select, index: usize, frame: *Frame) ?*Element {
     return options.getAtIndex(index, frame);
 }
 
-fn item(self: *Select, index: i32, frame: *Frame) ?*Element {
-    if (index < 0) {
-        return null;
-    }
-    return self.getOptionAt(@intCast(index), frame);
+fn item(self: *Select, index: u32, frame: *Frame) ?*Element {
+    return self.getOptionAt(index, frame);
 }
 
 // select.namedItem(name): the first option whose id or name is `name`.
@@ -622,6 +619,7 @@ pub const JsApi = struct {
     pub const validity = bridge.accessor(Select.getValidity, null, .{});
     pub const validationMessage = bridge.accessor(Select.getValidationMessage, null, .{});
     pub const @"[int]" = bridge.indexed(Select.getOptionAt, null, .{ .null_as_undefined = true });
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
     pub const item = bridge.function(Select.item, .{});
     pub const namedItem = bridge.function(Select.namedItem, .{});
     pub const add = bridge.function(Select.add, .{ .ce_reactions = true });

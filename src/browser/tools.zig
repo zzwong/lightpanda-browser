@@ -43,6 +43,8 @@ pub const lpEnvNames = marshal.lpEnvNames;
 pub const normalizeArgs = marshal.normalizeArgs;
 pub const substituteEnvVars = marshal.substituteEnvVars;
 pub const reverseSubstituteEnvVars = marshal.reverseSubstituteEnvVars;
+pub const restorePlaceholders = marshal.restorePlaceholders;
+pub const collectSubstitutedNames = marshal.collectSubstitutedNames;
 
 pub const parseArgsOrDefault = marshal.parseArgsOrDefault;
 const substituteStringArgs = marshal.substituteStringArgs;
@@ -119,6 +121,8 @@ pub const Tool = enum {
     consoleLogs,
     getUrl,
     getCookies,
+    setCookies,
+    getClipboard,
     getEnv,
     popups,
     download,
@@ -167,6 +171,8 @@ pub const Tool = enum {
             .acceptCookies => 33,
             .login => 34,
             .popups => 35,
+            .setCookies => 36,
+            .getClipboard => 37,
         };
     }
 
@@ -176,14 +182,14 @@ pub const Tool = enum {
     pub fn isRecorded(self: Tool) bool {
         return switch (self) {
             .goto, .screenshot, .evaluate, .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .download, .callPageTool, .classify, .acceptCookies, .login => true,
-            .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .pageTools => false,
+            .search, .markdown, .html, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .pageTools => false,
         };
     }
 
     /// Callable as `page.<tool>()` in a script: the recorded tools, plus the
     /// reads a script needs that a recording would only carry as noise.
     pub fn isScriptable(self: Tool) bool {
-        return self.isRecorded() or self == .getCookies;
+        return self.isRecorded() or self == .getCookies or self == .setCookies or self == .getClipboard;
     }
 
     /// Whether the tool's script form returns a Promise and so is recorded with
@@ -194,7 +200,7 @@ pub const Tool = enum {
     pub fn isAsync(self: Tool) bool {
         return switch (self) {
             .goto, .evaluate => true,
-            .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
+            .extract, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
         };
     }
 
@@ -204,7 +210,7 @@ pub const Tool = enum {
     pub fn waitsForReadiness(self: Tool) bool {
         return switch (self) {
             .waitForSelector, .waitForScript, .waitForState => true,
-            .goto, .evaluate, .extract, .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
+            .goto, .evaluate, .extract, .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked, .search, .markdown, .html, .screenshot, .links, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
         };
     }
 
@@ -214,19 +220,18 @@ pub const Tool = enum {
     /// Exhaustive so a new tool must choose.
     pub fn replaySafe(self: Tool) bool {
         return switch (self) {
-            .goto, .search, .markdown, .html, .links, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .pageTools, .classify => true,
+            .goto, .search, .markdown, .html, .links, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .pageTools, .classify => true,
             .evaluate, .click, .press, .screenshot, .download, .callPageTool, .acceptCookies, .login => false,
         };
     }
 
-    /// A read tool that navigates when handed a `url`. The read isn't recorded,
-    /// but the navigation is, so the recorder captures it as a `goto`. Excludes
-    /// `evaluate` (carries its own `url`), `search` (derived engine URL), and
-    /// `getCookies` (`url` filters, not navigates).
+    /// A tool that navigates when handed a `url`, which a recording replays as
+    /// a `goto`. Excludes `evaluate` (its script form carries `url`), `search`
+    /// (derived engine URL), and `getCookies` (`url` filters, not navigates).
     pub fn navigatesToUrl(self: Tool) bool {
         return switch (self) {
-            .markdown, .html, .screenshot, .links, .tree, .interactiveElements, .structuredData, .detectForms => true,
-            .goto, .search, .evaluate, .extract, .nodeDetails, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
+            .markdown, .html, .screenshot, .links, .tree, .interactiveElements, .structuredData, .detectForms, .extract => true,
+            .goto, .search, .evaluate, .nodeDetails, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
         };
     }
 
@@ -236,7 +241,7 @@ pub const Tool = enum {
         return switch (self) {
             .click, .fill, .hover, .selectOption, .setChecked => &.{"selector"},
             .screenshot => &.{"path"},
-            .goto, .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .waitForSelector, .waitForScript, .waitForState, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => &.{},
+            .goto, .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .scroll, .waitForSelector, .waitForScript, .waitForState, .press, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => &.{},
         };
     }
 
@@ -244,17 +249,16 @@ pub const Tool = enum {
     /// markdown, evaluate return value) rather than a status line on stderr.
     pub fn producesData(self: Tool) bool {
         return switch (self) {
-            .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .pageTools, .callPageTool, .classify, .acceptCookies, .login => true,
-            .goto, .screenshot, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .download => false,
+            .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getClipboard, .getEnv, .popups, .pageTools, .callPageTool, .classify, .acceptCookies, .login => true,
+            .goto, .screenshot, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .download, .setCookies => false,
         };
     }
 
     /// Result text is JSON, so a script gets the parsed value, not the string.
-    /// `getCookies` is JSON only under `CallOpts.structured`.
     pub fn returnsJson(self: Tool) bool {
         return switch (self) {
             .extract, .classify, .acceptCookies, .login, .getCookies => true,
-            .goto, .search, .markdown, .html, .links, .evaluate, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getEnv, .popups, .screenshot, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .pageTools, .callPageTool, .download => false,
+            .goto, .search, .markdown, .html, .links, .evaluate, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getClipboard, .getEnv, .popups, .screenshot, .click, .fill, .scroll, .waitForSelector, .waitForScript, .waitForState, .hover, .press, .selectOption, .setChecked, .pageTools, .callPageTool, .download, .setCookies => false,
         };
     }
 
@@ -266,7 +270,7 @@ pub const Tool = enum {
     pub fn reportsPageState(self: Tool) bool {
         return switch (self) {
             .goto, .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked => true,
-            .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .getEnv, .popups, .screenshot, .waitForSelector, .waitForScript, .waitForState, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
+            .search, .markdown, .html, .links, .evaluate, .extract, .tree, .nodeDetails, .interactiveElements, .structuredData, .detectForms, .findElement, .consoleLogs, .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .popups, .screenshot, .waitForSelector, .waitForScript, .waitForState, .download, .pageTools, .callPageTool, .classify, .acceptCookies, .login => false,
         };
     }
 
@@ -279,7 +283,7 @@ pub const Tool = enum {
             .extract, .classify, .evaluate => .extraction,
             .click, .fill, .scroll, .hover, .press, .selectOption, .setChecked, .acceptCookies, .login => .interaction,
             .waitForSelector, .waitForScript, .waitForState => .waiting,
-            .getUrl, .getCookies, .getEnv, .consoleLogs, .popups => .state,
+            .getUrl, .getCookies, .setCookies, .getClipboard, .getEnv, .consoleLogs, .popups => .state,
             .pageTools, .callPageTool => .page_tools,
         };
     }
@@ -416,11 +420,11 @@ pub fn errorCode(err: ToolError) ErrorCode {
 pub fn errorMessage(err: ToolError) []const u8 {
     return switch (err) {
         error.NodeNotFound => "NodeNotFound: the selector or backendNodeId matched nothing on the current page. Re-inspect the page (tree/interactiveElements) for fresh node ids, or omit backendNodeId to target the document root.",
-        error.FrameNotLoaded => "FrameNotLoaded: no page is loaded — call goto (or pass a url) first.",
+        error.FrameNotLoaded => "FrameNotLoaded: no page is loaded — call goto first, or pass `url` to a tool that takes one.",
         error.NavigationTimeout => "NavigationTimeout: no response arrived before the timeout, so the page is empty. Other sessions may be holding every connection (see --http-max-concurrent); retry goto or close idle sessions.",
         error.InvalidParams => "InvalidParams: the arguments don't fit this tool. Check names and types against the tool's input schema; `selector` parameters take plain CSS only.",
         error.InvalidSelector => "InvalidSelector: the selector argument is not a valid CSS selector. Only plain CSS is supported — playwright-style prefixes (text=, role=, xpath=) are not. Use findElement(role, name) for text/role lookup, or read tree/markdown to find a usable id/class.",
-        error.InvalidNodeType => "InvalidNodeType: the matched element's type doesn't fit this action — fill needs an input, textarea or <select>, selectOption needs a <select>, setChecked needs a checkbox or radio, click/hover/press need an Element. Check the tag with nodeDetails.",
+        error.InvalidNodeType => "InvalidNodeType: the matched element's type doesn't fit this action — fill needs an input, textarea or <select>, selectOption needs a <select>, setChecked needs a checkbox or radio, click/hover need an Element (or a text node inside one), press needs an Element. Check the tag with nodeDetails.",
         error.ScriptError => "ScriptError: the script didn't run — it has a syntax error or threw. waitForScript takes a JS expression with a truthy result (`window.ready === true`), not a function body: a top-level `return` is a syntax error here, though evaluate accepts one. Run the expression with evaluate to see what it throws.",
         error.ActionRefused => "ActionRefused: the element refused the action — it's disabled or read-only, there's no focused element for a press without a target, the page cancelled the edit (a beforeinput handler calling preventDefault), or the action is impossible here (a click can't uncheck a radio — check another radio in the group). Re-inspect with tree/interactiveElements.",
         error.Timeout => "Timeout: the waited-for condition never held within the timeout. Retry with a larger `timeout`, or check the page state first (tree/evaluate) — the condition may never become true.",
@@ -438,8 +442,7 @@ pub fn errorMessage(err: ToolError) []const u8 {
 pub const ToolResult = struct {
     text: []const u8,
     is_error: bool = false,
-    /// The call left a different document current, so `--save` records the
-    /// navigation a read tool's `url` made rather than one it skipped.
+    /// The call left a different document current.
     navigated: bool = false,
     /// Only set when the caller passed `CallOpts.inline_image`.
     image: ?lp.screenshot.Prepared = null,
@@ -523,6 +526,10 @@ pub const CallOpts = struct {
     /// Fill in `ToolResult.selector`: a registry id means nothing in a later
     /// session, so `--save` cannot replay a call that used one.
     record: bool = false,
+    /// Set to whether the call left another page loaded, or the same one at
+    /// another fragment, so a replay has to `goto` there as well. Not in
+    /// `ToolResult` because a call can move the page and then return an error.
+    moved: ?*bool = null,
     /// Scripts parse the text, so only model-facing callers set it.
     nav_note: bool = false,
     /// Set by model-facing callers so results report the page's WebMCP
@@ -530,8 +537,8 @@ pub const CallOpts = struct {
     page_tools_seen: ?*PageToolsSeen = null,
     /// Set by model-facing callers so `tree` can answer `delta`.
     tree_seen: ?*TreeSeen = null,
-    /// The caller parses the result, so `getCookies` answers in JSON rather
-    /// than the text lines a model reads, and `evaluate` its value as JSON.
+    /// The caller parses the result, so `evaluate` answers its value as JSON
+    /// and `getCookies` fails rather than explain that no page is loaded.
     structured: bool = false,
     source: TelemetryTool.Source,
 };
@@ -623,9 +630,30 @@ pub fn call(
 ) ToolError!ToolResult {
     const start = lp.datetime.milliTimestamp(.awake);
     const maybe_tool = std.meta.stringToEnum(Tool, tool_name);
-    const result = callInner(arena, session, registry, maybe_tool, tool_name, arguments, opts);
+    var result = callInner(arena, session, registry, maybe_tool, tool_name, arguments, opts);
+    if (opts.source != .script) {
+        if (maybe_tool) |tool| result = restoreEchoedPlaceholders(arena, tool, arguments, result);
+    }
     reportCall(session, maybe_tool, tool_name, arguments, opts.source, result, start);
     return result;
+}
+
+/// `$LP_*` placeholders are substituted into every string arg, so whatever a
+/// tool echoes back from one (a redirected URL, a name in an error) carries
+/// the secret. Only the values this call substituted are put back, so an
+/// unrelated `LP_*` value that happens to show in the result stays as is.
+/// Scripts treat page data as data and keep the value.
+fn restoreEchoedPlaceholders(arena: std.mem.Allocator, tool: Tool, arguments: ?std.json.Value, result: ToolError!ToolResult) ToolError!ToolResult {
+    var r = try result;
+    var substituted: std.ArrayList([]const u8) = .empty;
+    try collectSubstitutedNames(arena, tool, arguments, &substituted);
+    if (substituted.items.len == 0) return r;
+    r.text = try restorePlaceholders(arena, r.text, substituted.items);
+    if (r.page_state) |*state| {
+        state.url = try restorePlaceholders(arena, state.url, substituted.items);
+        if (state.title) |title| state.title = try restorePlaceholders(arena, title, substituted.items);
+    }
+    return r;
 }
 
 /// Telemetry and the session's observer for one finished call. `call` does
@@ -750,6 +778,16 @@ fn callInner(
         null;
 
     const loader_before = if (session.currentFrame()) |f| f._loader_id else null;
+    // Before dispatch: once the jump lands, the frame is already at the url.
+    const jumps_from: ?[]const u8 = if (tool.navigatesToUrl() and jumpsFragment(arena, session.currentFrame(), substituted))
+        try arena.dupe(u8, session.currentFrame().?.url)
+    else
+        null;
+    defer if (opts.moved) |moved| {
+        moved.* = if (session.currentFrame()) |frame| isLoaded(frame) and
+            (frame._loader_id != loader_before or
+                (jumps_from != null and !std.mem.eql(u8, jumps_from.?, frame.url))) else false;
+    };
     var result = dispatch(arena, session, registry, tool, substituted, opts) catch |err| {
         if (err == error.NavigationFailed) {
             if (formatNavigationError(arena, session)) |text|
@@ -858,7 +896,9 @@ fn dispatch(
         .consoleLogs => .{ .text = try execConsoleLogs(arena, session) },
         .popups => execPopups(arena, session, registry, substituted),
         .getUrl => .{ .text = try execGetUrl(session) },
-        .getCookies => .{ .text = try execGetCookies(arena, session, substituted, if (opts.structured) .json else .text) },
+        .getCookies => .{ .text = try execGetCookies(arena, session, substituted, opts.structured) },
+        .setCookies => .{ .text = try execSetCookies(arena, session, substituted) },
+        .getClipboard => .{ .text = try execGetClipboard(arena, session) },
         .download => try execDownload(arena, session, substituted),
         .pageTools => .{ .text = try execPageTools(arena, session) },
         .callPageTool => execCallPageTool(arena, session, registry, substituted),
@@ -880,8 +920,8 @@ pub fn evalScript(
     script: []const u8,
 ) ToolError!ToolResult {
     const z = try arena.dupeSentinel(u8, script, 0);
-    const page = try ensurePage(session, registry, null, null);
-    return runEval(arena, page, z, null, null, .text);
+    const page = try ensurePage(arena, session, registry, null, null);
+    return runEval(arena, page, z, null, .default, .text);
 }
 
 /// Schema-driven extraction. The schema is parsed in Zig so a syntax error
@@ -892,6 +932,8 @@ pub fn extract(
     session: *lp.Session,
     registry: *NodeRegistry,
     schema_json: []const u8,
+    url: ?[:0]const u8,
+    timeout: ?u32,
 ) ToolError!ToolResult {
     const trimmed = std.mem.trim(u8, schema_json, &std.ascii.whitespace);
     if (trimmed.len == 0 or trimmed[0] != '{') return error.InvalidParams;
@@ -899,8 +941,8 @@ pub fn extract(
     if (!valid) return error.InvalidParams;
 
     const script = try std.mem.concatWithSentinel(arena, u8, &.{ schema_walker_prefix, schema_json, schema_walker_suffix }, 0);
-    const page = try ensurePage(session, registry, null, null);
-    var result = try runEval(arena, page, script, null, null, .text);
+    const page = try ensurePage(arena, session, registry, url, timeout);
+    var result = try runEval(arena, page, script, null, .default, .text);
     // Checked here, on the full text: callers cap what they pass on.
     if (!result.is_error) result.no_data = isEmptyJson(arena, result.text);
     return result;
@@ -934,10 +976,16 @@ fn isEmptyValue(value: std.json.Value) bool {
 // string here would collide with the `{`/`}` throughout the walker body.
 const schema_walker_prefix =
     \\(function(schema){
-    \\  function valueOf(m, inner){
+    \\  // A bad selector otherwise surfaces as a bare SyntaxError naming neither
+    \\  // the selector nor the field.
+    \\  function query(el, sel, all, path){
+    \\    try { return all ? el.querySelectorAll(sel) : el.querySelector(sel); }
+    \\    catch (e) { throw new Error('extract: invalid CSS selector ' + JSON.stringify(sel) + ' at ' + path + (el === document ? ' (standard CSS only)' : ' (standard CSS only, matched inside the item)')); }
+    \\  }
+    \\  function valueOf(m, inner, path){
     \\    if (inner.fields) {
     \\      const r = {};
-    \\      for (const k in inner.fields) r[k] = ext(m, inner.fields[k]);
+    \\      for (const k in inner.fields) r[k] = ext(m, inner.fields[k], path + '.' + k);
     \\      return r;
     \\    }
     \\    if (inner.attr) {
@@ -951,26 +999,27 @@ const schema_walker_prefix =
     \\    }
     \\    return m.textContent.trim();
     \\  }
-    \\  function ext(el, v){
+    \\  function ext(el, v, path){
     \\    if (typeof v === 'string') {
     \\      if (v === '') return el.textContent.trim();
-    \\      const m = el.querySelector(v);
+    \\      const m = query(el, v, false, path);
     \\      return m ? m.textContent.trim() : null;
     \\    }
     \\    if (Array.isArray(v)) {
     \\      const inner = typeof v[0] === 'string' ? { selector: v[0] } : v[0];
-    \\      let matches = Array.from(el.querySelectorAll(inner.selector));
+    \\      let matches = Array.from(query(el, inner.selector, true, path));
     \\      if (typeof inner.limit === 'number') matches = matches.slice(0, inner.limit);
-    \\      return matches.map(function(m){ return valueOf(m, inner); });
+    \\      const item = path + '[]';
+    \\      return matches.map(function(m){ return valueOf(m, inner, item); });
     \\    }
-    \\    const t = v.selector ? el.querySelector(v.selector) : el;
+    \\    const t = v.selector ? query(el, v.selector, false, path) : el;
     \\    if (!t) return null;
-    \\    return valueOf(t, v);
+    \\    return valueOf(t, v, path);
     \\  }
     \\  const out = {};
     \\  let any = false;
     \\  for (const k in schema) {
-    \\    out[k] = ext(document, schema[k]);
+    \\    out[k] = ext(document, schema[k], k);
     \\    const v = out[k];
     \\    // A resolved array — even empty — is a real result (e.g. a page with
     \\    // zero comments); only an all-null schema means every selector missed.
@@ -1060,7 +1109,10 @@ fn navErrorNote(arena: std.mem.Allocator, frame: *const lp.Frame) !?[]const u8 {
 
 fn execGoto(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
     const args = try parseArgs(GotoParams, arena, arguments);
-    const result = try performGoto(session, registry, args.url, .{ .timeout = args.timeout, .wait_until = args.waitUntil });
+    const current = session.currentFrame();
+    const url = try resolveNavigationUrl(arena, current, args.url);
+    if (current) |frame| if (try navigateFragment(frame, url)) return "Navigated within the page.";
+    const result = try performGoto(session, registry, url, .{ .timeout = args.timeout, .wait_until = args.waitUntil });
     const status = if (session.currentFrame()) |frame| navStatus(arena, frame) else "unknown";
     return switch (result) {
         .completed => arena.print("Navigated. HTTP {s}.", .{status}),
@@ -1121,7 +1173,7 @@ fn execMarkdown(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeR
     };
     const args = try parseArgsOrDefault(Params, arena, arguments);
     const timer: std.Io.Timestamp = .now(lp.io, .boot);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
     // Resolved hrefs land in local_arena, and no JS call returns to reset it.
     defer page.resetLocalArena();
 
@@ -1189,7 +1241,7 @@ const HtmlParams = struct {
 
 fn execHtml(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
     const args = try parseArgsOrDefault(HtmlParams, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
     defer page.resetLocalArena();
 
     const target = try resolveScope(session, registry, page, args.selector, args.backendNodeId);
@@ -1216,7 +1268,7 @@ fn execScreenshot(arena: std.mem.Allocator, session: *lp.Session, registry: *Nod
     } else if (!inline_image) {
         return .{ .text = "pass `path`: this client cannot display an inline image", .is_error = true };
     }
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
     const scope = try resolveScope(session, registry, page, args.selector, args.backendNodeId);
     const state = lp.RenderTree.resolve(arena, scope, args.strip, page) catch return ToolError.OutOfMemory;
     var opts: lp.screenshot.Opts = .fromViewport(page.page.getViewport(), args.fullPage, args.mode);
@@ -1256,7 +1308,7 @@ fn execLinks(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
         timeout: ?u32 = null,
     };
     const args = try parseArgsOrDefault(Params, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     var links_list = lp.links.collectLinks(arena, page.document.asNode(), page) catch
         return ToolError.InternalError;
@@ -1278,7 +1330,7 @@ fn execTree(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegis
         delta: bool = false,
     };
     const args = try parseArgsOrDefault(TreeParams, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     const root_node = (try resolveOptionalNode(registry, args.backendNodeId)) orelse page.document.asNode();
     const st = lp.SemanticTree.init(arena, root_node, .{ .persisted = registry }, page, .{
@@ -1422,7 +1474,7 @@ fn execNodeDetails(arena: std.mem.Allocator, session: *lp.Session, registry: *No
 
 fn execInteractiveElements(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
     const args = try parseArgsOrDefault(UrlParams, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     const elements = lp.interactive.collectInteractiveElements(page.document.asNode(), arena, page) catch
         return ToolError.InternalError;
@@ -1433,7 +1485,7 @@ fn execInteractiveElements(arena: std.mem.Allocator, session: *lp.Session, regis
 
 fn execStructuredData(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, arguments: ?std.json.Value) ToolError![]const u8 {
     const args = try parseArgsOrDefault(UrlParams, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     const data = lp.structured_data.collectStructuredData(page.document.asNode(), arena, page) catch
         return ToolError.InternalError;
@@ -1447,7 +1499,7 @@ fn execDetectForms(arena: std.mem.Allocator, session: *lp.Session, registry: *No
         includeValidation: bool = false,
     };
     const args = try parseArgsOrDefault(Params, arena, arguments);
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     const forms_data = lp.forms.collectForms(arena, page.document.asNode(), page, args.includeValidation) catch
         return ToolError.InternalError;
@@ -1482,6 +1534,8 @@ pub const EvaluateHandle = struct {
     loader_id: u32,
     promise: lp.js.Promise.Global,
     save: ?[]const u8,
+    /// How long the promise may stay pending.
+    timeout_ms: u32,
 };
 
 pub const StartedEvaluate = union(enum) {
@@ -1550,10 +1604,11 @@ fn beginEvaluate(
     on_pending: enum { wait, hand_back },
     encoding: ValueEncoding,
 ) ToolError!StartedEvaluate {
-    const page = try ensurePage(session, registry, args.url, args.timeout);
+    const page = try ensurePage(arena, session, registry, args.url, args.timeout);
 
     const prelude = bridgePrelude(arena, &session.bridge_store) catch return ToolError.OutOfMemory;
-    _ = try runEval(arena, page, prelude, null, null, .text);
+    _ = try runEval(arena, page, prelude, null, .default, .text);
+    const promise_timeout_ms = args.timeout orelse eval_promise_timeout_ms;
 
     // Block scope preserves a trailing expression's value and keeps top-level
     // `let`/`const` from leaking; top-level `await`/`return` need the async IIFE.
@@ -1569,8 +1624,9 @@ fn beginEvaluate(
     ) catch return ToolError.OutOfMemory;
 
     var promise: ?lp.js.Promise.Global = null;
-    const result = try runEval(arena, page, block_script, iife_script, if (on_pending == .hand_back) &promise else null, encoding);
-    if (promise) |p| return .{ .pending = .{ .frame_id = page._frame_id, .loader_id = page._loader_id, .promise = p, .save = args.save } };
+    const promise_wait: PromiseWait = if (on_pending == .hand_back) .{ .hand_back = &promise } else .{ .wait_ms = promise_timeout_ms };
+    const result = try runEval(arena, page, block_script, iife_script, promise_wait, encoding);
+    if (promise) |p| return .{ .pending = .{ .frame_id = page._frame_id, .loader_id = page._loader_id, .promise = p, .save = args.save, .timeout_ms = promise_timeout_ms } };
     return .{ .done = try finishEvaluate(arena, session, registry, page, args.save, result) };
 }
 
@@ -1589,7 +1645,7 @@ fn finishEvaluate(
     const app_allocator = session.browser.app.allocator;
 
     // Sync lp.* before any queued navigation tears down this JS context.
-    const postlude_result: ?ToolResult = runEval(arena, page, bridge_postlude, null, null, .text) catch |err| switch (err) {
+    const postlude_result: ?ToolResult = runEval(arena, page, bridge_postlude, null, .default, .text) catch |err| switch (err) {
         error.OutOfMemory => return ToolError.OutOfMemory,
         else => null,
     };
@@ -1635,6 +1691,8 @@ fn execExtract(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRe
     const Params = struct {
         schema: std.json.Value,
         save: ?[]const u8 = null,
+        url: ?[:0]const u8 = null,
+        timeout: ?u32 = null,
     };
     const args = try parseArgs(Params, arena, arguments);
     // The schema used to be declared as a JSON string; scripts and clients
@@ -1644,7 +1702,7 @@ fn execExtract(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRe
         .object => std.json.Stringify.valueAlloc(arena, args.schema, .{}) catch return ToolError.OutOfMemory,
         else => return ToolError.InvalidParams,
     };
-    const result = try extract(arena, session, registry, schema);
+    const result = try extract(arena, session, registry, schema, args.url, args.timeout);
 
     if (!result.is_error) if (args.save) |name| {
         bridgeStoreSet(session.browser.app.allocator, &session.bridge_store, name, result.text) catch |err| switch (err) {
@@ -1657,6 +1715,8 @@ fn execExtract(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRe
     return result;
 }
 
+/// How long an evaluate waits on the promise its script returns, unless the
+/// call passes a `timeout`.
 pub const eval_promise_timeout_ms: u32 = 30_000;
 
 fn execPageTools(arena: std.mem.Allocator, session: *lp.Session) ToolError![]const u8 {
@@ -1753,7 +1813,7 @@ fn runPageTool(arena: std.mem.Allocator, session: *lp.Session, page: *lp.Frame, 
     if (value.isPromise()) {
         const promise = value.toPromise();
         const loader_id = page._loader_id;
-        if (waitForPromise(page, promise)) |failed| {
+        if (waitForPromise(page, promise, eval_promise_timeout_ms)) |failed| {
             // Nothing will read the result, so let the tool stop, unless a
             // navigation took the signal with the old document.
             if (session.findFrameByLoaderId(loader_id)) |frame| {
@@ -1810,16 +1870,24 @@ fn pageToolResult(arena: std.mem.Allocator, value: lp.js.Value) !ToolResult {
     return .{ .text = text.written(), .is_error = (try obj.get("isError")).isTrue() };
 }
 
+/// What runEval does with a promise the script returns.
+const PromiseWait = union(enum) {
+    /// Wait up to this long for it to settle.
+    wait_ms: u32,
+    /// Persist it here if still pending, and return a placeholder result.
+    hand_back: *?lp.js.Promise.Global,
+
+    const default: PromiseWait = .{ .wait_ms = eval_promise_timeout_ms };
+};
+
 /// Runs `fallback` only if `script` fails to *compile* — a compile failure ran
 /// nothing, so retrying is safe; a runtime throw keeps `script`'s error.
-/// With `pending_out`, a promise still pending is persisted there instead of
-/// waited on, and the returned result is a placeholder.
 fn runEval(
     arena: std.mem.Allocator,
     page: *lp.Frame,
     script: [:0]const u8,
     fallback: ?[:0]const u8,
-    pending_out: ?*?lp.js.Promise.Global,
+    promise_wait: PromiseWait,
     encoding: ValueEncoding,
 ) ToolError!ToolResult {
     var ls: lp.js.Local.Scope = undefined;
@@ -1831,18 +1899,20 @@ fn runEval(
     defer try_catch.deinit();
 
     const js_result = ls.local.compileAndRun(script, null) catch |err| {
-        if (err == error.CompilationError) if (fallback) |fb| return runEval(arena, page, fb, null, pending_out, encoding);
+        if (err == error.CompilationError) if (fallback) |fb| return runEval(arena, page, fb, null, promise_wait, encoding);
         return .{ .text = try formatJsError(arena, &try_catch, err), .is_error = true, .failure = .script_error };
     };
 
     if (js_result.isPromise()) {
         const promise = js_result.toPromise();
-        if (pending_out) |out| if (promise.state() == .pending) {
-            promise.markAsHandled();
-            out.* = promise.persist() catch return ToolError.OutOfMemory;
-            return .{ .text = "" };
-        };
-        if (waitForPromise(page, promise)) |failed| return failed;
+        promise.markAsHandled();
+        switch (promise_wait) {
+            .wait_ms => |ms| if (waitForPromise(page, promise, ms)) |failed| return failed,
+            .hand_back => |out| if (promise.state() == .pending) {
+                out.* = promise.persist() catch return ToolError.OutOfMemory;
+                return .{ .text = "" };
+            },
+        }
         return settledResult(arena, promise, &try_catch, encoding);
     }
 
@@ -1867,7 +1937,7 @@ fn settledResult(arena: std.mem.Allocator, promise: lp.js.Promise, try_catch: *l
 
 /// Runs `page` until `promise` settles. Returns the error result when it
 /// times out or the run is cancelled, null once it settled.
-fn waitForPromise(page: *lp.Frame, promise: lp.js.Promise) ?ToolResult {
+fn waitForPromise(page: *lp.Frame, promise: lp.js.Promise, timeout_ms: u32) ?ToolResult {
     promise.markAsHandled();
 
     const PromiseSettled = struct {
@@ -1877,7 +1947,7 @@ fn waitForPromise(page: *lp.Frame, promise: lp.js.Promise) ?ToolResult {
         }
     };
     var runner = page._session.runner(.{});
-    runner.waitUntil(page._frame_id, eval_promise_timeout_ms, PromiseSettled{ .promise = promise }) catch |err| return switch (err) {
+    runner.waitUntil(page._frame_id, timeout_ms, PromiseSettled{ .promise = promise }) catch |err| return switch (err) {
         error.Cancelled => .{ .text = "promise: cancelled", .is_error = true },
         error.Timeout => .{ .text = "promise: timed out waiting for resolution", .is_error = true },
         else => .{ .text = "promise: tick failed", .is_error = true },
@@ -2076,16 +2146,20 @@ fn formatActionResult(
 
 /// What `finalizeAction` compares against; take it before the action runs.
 pub const ActionScope = struct {
-    frame: ?*lp.Frame,
+    loader_id: ?u32,
     popups: usize,
-    /// Watch for a window the action opens late. Click-like actions only:
-    /// the watch can cost its full budget on pages that never go quiet.
-    await_late_popup: bool = false,
+    /// Budget (ms) to drain pending tasks/fetches after a non-navigating action.
+    /// Quiet pages pay nothing; busy ones pay at most this. Click and press
+    /// raise it to `late_popup_budget_ms` unless `waitForPopup` is false.
+    settle_budget_ms: u32 = action_settle_budget_ms,
 };
 
 pub fn beginAction(session: *lp.Session) ActionScope {
     const frame = session.currentFrame();
-    return .{ .frame = frame, .popups = if (frame) |f| session.popupOwner(f.page).popups.items.len else 0 };
+    return .{
+        .loader_id = if (frame) |f| f._loader_id else null,
+        .popups = if (frame) |f| session.popupOwner(f.page).popups.items.len else 0,
+    };
 }
 
 /// Where a settled action left the page.
@@ -2101,19 +2175,19 @@ const Settled = struct {
 /// `finalizeAction` adds the prose a single-action tool reports; a tool that
 /// writes its own result calls this directly.
 pub fn settleAction(session: *lp.Session, registry: *NodeRegistry, scope: ActionScope) ToolError!Settled {
-    const before = scope.frame;
+    const before = scope.loader_id;
     var page = try drainNavigation(session, registry, before);
 
     // Skipped after a navigation: the new page's timers would hold the watch
     // for its full budget, and the old page's pending popup died with it.
-    if (scope.await_late_popup and page == before and session.popupOwner(page.page).popups.items.len == scope.popups) {
-        watchLatePopup(session, scope.popups) catch |err| switch (err) {
-            // A cancel must not come out as a plain "Clicked".
+    if (scope.settle_budget_ms > 0 and page._loader_id == before and session.popupOwner(page.page).popups.items.len == scope.popups) {
+        drainActionTasks(session, scope.popups, scope.settle_budget_ms) catch |err| switch (err) {
+            // A cancel must not come out as a successful action.
             error.Cancelled => return ToolError.Cancelled,
             // Best effort: any other tick error just ends the watch.
-            else => log.debug(.browser, "late popup watch", .{ .err = err }),
+            else => log.debug(.browser, "action settle drain", .{ .err = err }),
         };
-        // The watch can end with the click's own navigation still queued.
+        // The drain can end with a queued navigation still pending.
         page = try drainNavigation(session, registry, before);
     }
 
@@ -2142,36 +2216,48 @@ pub fn settleAction(session: *lp.Session, registry: *NodeRegistry, scope: Action
     return .{ .frame = page, .note = note };
 }
 
-/// Drain a queued navigation and resolve the live frame. A navigation that
-/// swapped the root tore down the Page `before` belonged to
-/// (`Session.replaceRootImmediate` / `commitPendingPage`), so every DOMNode
-/// pointer in the registry dangles. `before` is only compared, never
-/// dereferenced.
-fn drainNavigation(session: *lp.Session, registry: *NodeRegistry, before: ?*lp.Frame) ToolError!*lp.Frame {
+/// Drain a queued navigation and resolve the live frame. A root navigation
+/// invalidates every DOMNode pointer in the registry — either by swapping the
+/// Page (`Session.replaceRootImmediate` / `commitPendingPage`) or, when
+/// `page.group.isShared()`, by re-initializing `&page.frame` at the same
+/// pointer address with a new `_loader_id` (`Session.navigateRootInPlace`).
+/// Comparing `_loader_id` catches both.
+fn drainNavigation(session: *lp.Session, registry: *NodeRegistry, before_loader_id: ?u32) ToolError!*lp.Frame {
     try awaitQueuedNavigation(session);
     const page = try requireFrame(session);
-    if (before != null and before.? != page) registry.reset();
+    if (before_loader_id != null and before_loader_id.? != page._loader_id) registry.reset();
     return page;
 }
+
+// Non-navigating actions (fill, selectOption, setChecked, hover) run a short
+// drain so short timers (e.g. 0 ms) and fast fetches settle before the caller
+// inspects the page. `scroll` runs the same path, though `scroll`/`scrollend`
+// events are scheduled with `.blocks_done = false`, so `msToNextBlockingTask()`
+// skips them and only blocking timers/fetches run during the drain. Quiet
+// pages return immediately.
+const action_settle_budget_ms = 50;
 
 // Handlers that fetch or set a timer before `window.open`. A quiet page pays
 // nothing; a busy one pays at most this.
 const late_popup_budget_ms = 1000;
 
-/// Watch for a window the action opens late. Ends once one opens, or once
-/// nothing could still open one inside the budget: an unrelated timer due
-/// after the deadline must not hold the watch for its full length.
-fn watchLatePopup(session: *lp.Session, popups_before: usize) !void {
+/// Drain pending tasks and fetches up to `budget_ms` after an action. Ends
+/// once a popup opens, or once nothing could still run inside the budget: an
+/// unrelated timer due after the deadline must not hold the drain.
+fn drainActionTasks(session: *lp.Session, popups_before: usize, budget_ms: u32) !void {
     const frame = session.currentFrame() orelse return;
     const Watch = struct {
         session: *lp.Session,
         frame_id: u32,
+        before_loader_id: u32,
         popups_before: usize,
         deadline: u64,
 
         pub fn met(self: @This()) !bool {
             const page = self.session.pendingOrLivePage(self.frame_id) orelse return true;
             if (page.popups.items.len > self.popups_before) return true;
+            const current = self.session.currentFrame() orelse return true;
+            if (current._queued_navigation != null or current._loader_id != self.before_loader_id) return true;
             const browser = self.session.browser;
             if (!self.session.http_client.activity().idle()) return false;
             if (browser.foreground_task_posted.load(.acquire)) return false;
@@ -2182,11 +2268,12 @@ fn watchLatePopup(session: *lp.Session, popups_before: usize) !void {
     const watch: Watch = .{
         .session = session,
         .frame_id = session.popupOwner(frame.page).frame._frame_id,
+        .before_loader_id = frame._loader_id,
         .popups_before = popups_before,
-        .deadline = lp.datetime.milliTimestamp(.boot) + late_popup_budget_ms,
+        .deadline = lp.datetime.milliTimestamp(.boot) + budget_ms,
     };
     var runner = session.runner(.{});
-    runner.waitUntil(watch.frame_id, late_popup_budget_ms, watch) catch |err| switch (err) {
+    runner.waitUntil(watch.frame_id, budget_ms, watch) catch |err| switch (err) {
         error.Timeout => {},
         else => return err,
     };
@@ -2229,7 +2316,7 @@ fn execClick(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
     const caveat = clickCaveat(resolved);
 
     var scope = beginAction(session);
-    scope.await_late_popup = args.waitForPopup;
+    scope.settle_budget_ms = if (args.waitForPopup) late_popup_budget_ms else 0;
 
     lp.actions.click(resolved.node, resolved.page) catch |err| return mapActionError(err);
 
@@ -2241,7 +2328,7 @@ fn execClick(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
 /// hidden element gets a click no user could make. Either way a bare
 /// "Clicked element" reads as if the page reacted.
 fn clickCaveat(resolved: NodeAndPage) []const u8 {
-    const el = resolved.node.is(Element) orelse return "";
+    const el = lp.actions.pointerTarget(resolved.node) orelse return "";
     if (el.isDisabled()) {
         return " but it is disabled: the page got the pointer events and no click";
     }
@@ -2449,7 +2536,7 @@ fn execPress(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegi
     }
 
     var scope = beginAction(session);
-    scope.await_late_popup = args.waitForPopup;
+    scope.settle_budget_ms = if (args.waitForPopup) late_popup_budget_ms else 0;
 
     lp.actions.press(target_node, args.key, page) catch |err| return mapActionError(err);
 
@@ -2617,6 +2704,10 @@ fn execGetUrl(session: *lp.Session) ToolError![]const u8 {
     return page.url;
 }
 
+fn execGetClipboard(arena: std.mem.Allocator, session: *lp.Session) ToolError![]const u8 {
+    return try arena.dupe(u8, session.browser.clipboard);
+}
+
 /// One entry of the `popups` listing: the page's main window first, then the
 /// windows it opened.
 const PopupEntry = struct {
@@ -2669,58 +2760,58 @@ fn execPopups(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeReg
     return .{ .text = try renderJson(arena, entries.items, .{}) };
 }
 
-fn execGetCookies(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.json.Value, format: enum { text, json }) ToolError![]const u8 {
+/// JSON in the form `setCookies` and `--cookie` take, so a model can hand
+/// the result back as it is.
+fn execGetCookies(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.json.Value, structured: bool) ToolError![]const u8 {
     const Params = struct { url: ?[]const u8 = null, all: bool = false };
     const args = try parseArgsOrDefault(Params, arena, arguments);
 
     const jar = &session.cookie_jar;
     jar.removeExpired(null);
-    if (jar.len == 0) return switch (format) {
-        .text => "No cookies.",
-        .json => "[]",
-    };
+    if (jar.len == 0) return "[]";
 
     const filter_url: ?[:0]const u8 = blk: {
         if (args.all) break :blk null;
         if (args.url) |u| break :blk arena.dupeSentinel(u8, u, 0) catch return ToolError.InternalError;
         if (session.currentFrame()) |f| break :blk f.url;
-        return switch (format) {
-            .text => "No current page. Pass `url` to filter by host or `all=true` to list every cookie.",
-            .json => ToolError.FrameNotLoaded,
-        };
+        if (structured) return ToolError.FrameNotLoaded;
+        return "No current page. Pass `url` to filter by host or `all=true` to list every cookie.";
     };
     const host: ?[]const u8 = if (filter_url) |u| lp.URL.getHostname(u) else null;
 
     var aw: std.Io.Writer.Allocating = .init(arena);
     const writer = &aw.writer;
     var count: usize = 0;
-    if (format == .json) writer.writeByte('[') catch return ToolError.InternalError;
+    writer.writeByte('[') catch return ToolError.InternalError;
     var it = jar.iterator();
     while (it.next()) |cookie| {
         if (host) |h| if (!cookie.matchesHost(h)) continue;
-        switch (format) {
-            .text => {
-                writer.print("{s}={s}", .{ cookie.name, cookie.value }) catch return ToolError.InternalError;
-                writer.print("; domain={s}; path={s}", .{ cookie.domain, cookie.path }) catch return ToolError.InternalError;
-                if (cookie.secure) writer.writeAll("; Secure") catch return ToolError.InternalError;
-                if (cookie.http_only) writer.writeAll("; HttpOnly") catch return ToolError.InternalError;
-                writer.writeAll("\n") catch return ToolError.InternalError;
-            },
-            .json => {
-                if (count > 0) writer.writeByte(',') catch return ToolError.InternalError;
-                lp.cookies.writeCookieJson(cookie, writer) catch return ToolError.InternalError;
-            },
-        }
+        writer.writeAll(if (count == 0) "\n" else ",\n") catch return ToolError.InternalError;
+        lp.cookies.writeCookieJson(cookie, writer) catch return ToolError.InternalError;
         count += 1;
     }
-    switch (format) {
-        .text => if (count == 0) {
-            const label = filter_url orelse "(unfiltered)";
-            return arena.print("No cookies for {s}.", .{label}) catch ToolError.InternalError;
-        },
-        .json => writer.writeByte(']') catch return ToolError.InternalError,
-    }
+    writer.writeAll(if (count == 0) "]" else "\n]") catch return ToolError.InternalError;
     return aw.written();
+}
+
+fn execSetCookies(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.json.Value) ToolError![]const u8 {
+    const Params = struct { cookies: []lp.cookies.JsonCookie };
+    const args = try parseArgs(Params, arena, arguments);
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const writer = &aw.writer;
+    const now = lp.datetime.timestamp(.real);
+    var stored: usize = 0;
+    for (args.cookies) |*jc| {
+        // Nested, so the top-level `$LP_*` pass never reached it.
+        jc.value = try substituteEnvVars(arena, jc.value);
+        lp.cookies.addJson(&session.cookie_jar, jc.*, now) catch |err| {
+            writer.print("\nRefused {s} for {s}: {s}", .{ jc.name, jc.domain, @errorName(err) }) catch return ToolError.InternalError;
+            continue;
+        };
+        stored += 1;
+    }
+    return arena.print("Set {d} of {d} cookies.{s}", .{ stored, args.cookies.len, aw.written() }) catch ToolError.InternalError;
 }
 
 /// Generous: the body is the payload, and a slow multi-megabyte PDF is a
@@ -2740,7 +2831,7 @@ fn execDownload(arena: std.mem.Allocator, session: *lp.Session, arguments: ?std.
     const frame = try requireFrame(session);
 
     // Replaces `path` only on success, so a failed download leaves it as it was.
-    var af = std.Io.Dir.cwd().createFileAtomic(lp.io, args.path, .{ .replace = true }) catch |err| {
+    var af = std.Io.Dir.cwd().createFileAtomic(lp.io, args.path, .{ .replace = true, .make_path = true }) catch |err| {
         return writeError(arena, args.path, err);
     };
     defer af.deinit(lp.io);
@@ -2811,15 +2902,12 @@ pub fn renderJson(arena: std.mem.Allocator, value: anytype, options: std.json.St
     return std.json.Stringify.valueAlloc(arena, value, options) catch ToolError.InternalError;
 }
 
-fn ensurePage(session: *lp.Session, registry: *NodeRegistry, url: ?[:0]const u8, timeout: ?u32) ToolError!*lp.Frame {
-    if (url) |u| {
+fn ensurePage(arena: std.mem.Allocator, session: *lp.Session, registry: *NodeRegistry, url: ?[:0]const u8, timeout: ?u32) ToolError!*lp.Frame {
+    if (url) |raw| {
+        const u = try resolveNavigationUrl(arena, session.currentFrame(), raw);
         if (session.currentFrame()) |frame| {
-            const is_loaded = frame._parse_state != .pre and frame._last_navigate_error == null;
-            // Reloading would discard what a redirect or in-page navigation did.
-            const is_here = std.mem.eql(u8, frame.url, u) or std.mem.eql(u8, frame._requested_url, u);
-            if (is_loaded and is_here) {
-                return frame;
-            }
+            if (isHere(frame, u)) return frame;
+            if (try navigateFragment(frame, u)) return frame;
         }
         _ = try performGoto(session, registry, u, .{ .timeout = timeout });
     }
@@ -2843,6 +2931,66 @@ pub const StartedGoto = union(enum) {
     /// What is wrong with the arguments; nothing was navigated.
     invalid: []const u8,
 };
+
+/// A link copied from a page's markdown or HTML may come as the page wrote it,
+/// so a relative reference resolves against `frame` as following the link
+/// would. Anything else keeps address-bar handling, where `example.com` is a
+/// host: a bare `page.html` is ambiguous and stays a host too.
+fn resolveNavigationUrl(arena: std.mem.Allocator, frame: ?*lp.Frame, url: [:0]const u8) ToolError![:0]const u8 {
+    if (!isRelativeReference(url)) return url;
+    const f = frame orelse return ToolError.FrameNotLoaded;
+    return lp.URL.resolve(arena, f.base(), url, .{ .encoding = f.charset }) catch ToolError.NavigationFailed;
+}
+
+/// The loaded page is already at `url`. Reloading would discard what a redirect
+/// or an in-page navigation did.
+fn isHere(frame: *const lp.Frame, url: []const u8) bool {
+    if (!isLoaded(frame)) return false;
+    return std.mem.eql(u8, frame.url, url) or std.mem.eql(u8, frame._requested_url, url);
+}
+
+fn isLoaded(frame: *const lp.Frame) bool {
+    return frame._parse_state != .pre and frame._last_navigate_error == null;
+}
+
+fn isFragmentOf(frame: *const lp.Frame, url: [:0]const u8) bool {
+    return isLoaded(frame) and std.mem.findScalar(u8, url, '#') != null and lp.URL.eqlDocument(frame.url, url);
+}
+
+/// The call's `url` would move the loaded page to another fragment, as
+/// `ensurePage` does when it is neither here nor a new document.
+fn jumpsFragment(arena: std.mem.Allocator, frame: ?*lp.Frame, args: ?std.json.Value) bool {
+    const f = frame orelse return false;
+    const a = args orelse return false;
+    if (a != .object) return false;
+    const raw = switch (a.object.get("url") orelse return false) {
+        .string => |str| str,
+        else => return false,
+    };
+    if (raw.len == 0) return false;
+    const raw_z = arena.dupeSentinel(u8, raw, 0) catch return false;
+    const u = resolveNavigationUrl(arena, f, raw_z) catch return false;
+    return !isHere(f, u) and isFragmentOf(f, u);
+}
+
+/// A url that only changes the loaded document's fragment moves within the
+/// page, as following the link would, so it keeps the page's state instead of
+/// reloading. False when `url` needs a real navigation.
+fn navigateFragment(frame: *lp.Frame, url: [:0]const u8) ToolError!bool {
+    if (!isFragmentOf(frame, url)) return false;
+    frame.scheduleNavigation(url, .{ .kind = .{ .push = null } }, .{ .script = null }) catch return ToolError.NavigationFailed;
+    return true;
+}
+
+fn isRelativeReference(url: []const u8) bool {
+    if (url.len == 0) return false;
+    return switch (url[0]) {
+        '/', '?', '#' => true,
+        '.' => std.mem.eql(u8, url, ".") or std.mem.eql(u8, url, "..") or
+            std.mem.startsWith(u8, url, "./") or std.mem.startsWith(u8, url, "../"),
+        else => false,
+    };
+}
 
 /// Open a fresh top-level page and start its navigation. The frame is non-null
 /// right after createPage but navigate can change/null it, so callers re-fetch.
@@ -2907,8 +3055,20 @@ pub fn startGoto(
         .invalid => |result| return .{ .invalid = result.text },
         .ok => |args| args,
     };
+    // Only the page this `Page` object already shows: a fresh one has no url
+    // of its own, even when another page is loaded.
+    const base: ?*lp.Frame = if (receiver_frame_id) |fid|
+        if (session.livePage(fid)) |p| &p.frame else null
+    else
+        null;
+    const url = try resolveNavigationUrl(arena, base, args.url);
+    if (base) |frame| if (try navigateFragment(frame, url)) return .{ .started = .{
+        .frame_id = frame._frame_id,
+        .timeout_ms = args.timeout orelse default_nav_timeout_ms,
+        .until = args.waitUntil,
+    } };
     if (receiver_frame_id) |fid| closePage(session, registry, fid);
-    const page = try openPage(session, args.url);
+    const page = try openPage(session, url);
     return .{ .started = .{
         .frame_id = page.frame_id,
         .timeout_ms = args.timeout orelse default_nav_timeout_ms,
@@ -3090,6 +3250,26 @@ test "evaluate: structured answers with the value as JSON" {
         const json = try call(aa, page.session, &registry, "evaluate", .{ .object = args }, .{ .source = .user, .structured = true });
         try std.testing.expectEqualStrings(case.json, json.text);
     }
+}
+
+test "evaluate: timeout bounds the wait on a returned promise" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+
+    const aa = testing.arena_allocator;
+    const never = try call(aa, page.session, &registry, "evaluate", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"script":"new Promise(() => {})","timeout":50}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(never.is_error);
+    try std.testing.expectEqualStrings("promise: timed out waiting for resolution", never.text);
+
+    const later = try call(aa, page.session, &registry, "evaluate", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"script":"new Promise((r) => setTimeout(() => r('ok'), 20))","timeout":5000}
+    , .{}), .{ .source = .user });
+    try std.testing.expectEqualStrings("ok", later.text);
 }
 
 test "fill: the wrong element type names the constraint" {
@@ -3456,6 +3636,87 @@ test "tools: treeDelta places added and moved nodes, and gives up on a reorder" 
     try std.testing.expect(try treeDelta(aa, old, "1 RootWebArea 'Shop'\n") == null);
 }
 
+test "tools: goto resolves a relative url against the current page" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    const session = testing.test_session;
+    defer if (session.primaryPage()) |page| page.close();
+
+    const aa = testing.arena_allocator;
+    const steps = [_]struct { url: []const u8, expected: []const u8 }{
+        .{ .url = "http://localhost:9582/src/browser/tests/mcp_nav.html", .expected = "http://localhost:9582/src/browser/tests/mcp_nav.html" },
+        .{ .url = "../tests/mcp_nav.html?a=1", .expected = "http://localhost:9582/src/browser/tests/mcp_nav.html?a=1" },
+        .{ .url = "/src/browser/tests/mcp_nav.html", .expected = "http://localhost:9582/src/browser/tests/mcp_nav.html" },
+        .{ .url = "?b=2", .expected = "http://localhost:9582/src/browser/tests/mcp_nav.html?b=2" },
+    };
+    for (steps) |step| {
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, aa, try aa.print("{{\"url\":\"{s}\"}}", .{step.url}), .{});
+        const r = try call(aa, session, &registry, "goto", args, .{ .source = .user });
+        try std.testing.expectEqualStrings("Navigated. HTTP 200 OK.", r.text);
+        try std.testing.expectEqualStrings(step.expected, session.currentFrame().?.url);
+    }
+}
+
+test "tools: a fragment goto stays on the page instead of reloading it" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    const session = testing.test_session;
+    defer if (session.primaryPage()) |page| page.close();
+
+    const aa = testing.arena_allocator;
+    _ = try call(aa, session, &registry, "goto", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"http://localhost:9582/src/browser/tests/mcp_nav.html"}
+    , .{}), .{ .source = .user });
+    const frame = session.currentFrame().?;
+    _ = try call(aa, session, &registry, "evaluate", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"script":"window.marker = 'kept'; 1"}
+    , .{}), .{ .source = .user });
+
+    const r = try call(aa, session, &registry, "goto", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"#top"}
+    , .{}), .{ .source = .user });
+    try std.testing.expectEqualStrings("Navigated within the page.", r.text);
+    try std.testing.expectEqual(frame, session.currentFrame().?);
+    try std.testing.expectEqualStrings("http://localhost:9582/src/browser/tests/mcp_nav.html#top", frame.url);
+
+    // A reading tool's url takes the same path.
+    _ = try call(aa, session, &registry, "tree", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"#bottom"}
+    , .{}), .{ .source = .user });
+    try std.testing.expectEqual(frame, session.currentFrame().?);
+    try std.testing.expectEqualStrings("http://localhost:9582/src/browser/tests/mcp_nav.html#bottom", frame.url);
+
+    const marker = try call(aa, session, &registry, "evaluate", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"script":"window.marker + ' ' + location.hash"}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(std.mem.find(u8, marker.text, "kept #bottom") != null);
+}
+
+test "tools: goto refuses a relative url when no page is loaded" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    const session = testing.test_session;
+    if (session.primaryPage()) |page| page.close();
+
+    const aa = testing.arena_allocator;
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"../page.html"}
+    , .{});
+    try std.testing.expectError(ToolError.FrameNotLoaded, call(aa, session, &registry, "goto", args, .{ .source = .user }));
+}
+
+test "tools: isRelativeReference" {
+    for ([_][]const u8{ "/a", "//cdn.example.com/a", "./a", "../a", ".", "..", "?q=1", "#x" }) |url| {
+        try std.testing.expect(isRelativeReference(url));
+    }
+    for ([_][]const u8{ "", "https://example.com/", "example.com", "page.html", ".hidden", "about:blank" }) |url| {
+        try std.testing.expect(!isRelativeReference(url));
+    }
+}
+
 test "tools: goto flags an error status instead of reporting success" {
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
@@ -3627,6 +3888,55 @@ test "tools: a navigation that keeps the frame id counts as navigated" {
     try std.testing.expect(std.mem.startsWith(u8, left.text, "HTTP 404 Not Found: this is likely an error"));
 }
 
+test "tools: moved reports the page a call opened, even when it failed" {
+    const aa = testing.arena_allocator;
+    const session = testing.test_session;
+    const page = "http://localhost:9582/src/browser/tests/mcp_actions.html";
+    const Step = struct { tool: []const u8 = "extract", args: []const u8, moved: bool, fails: bool = false };
+    const ok = "\"schema\":{\"btn\":\"#btn\"}}";
+    const bad = "\"schema\":{\"btn\":\"+ p\"}}";
+
+    // Each case starts without a page.
+    const cases = [_][]const Step{
+        &.{
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ ok, .moved = true },
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ ok, .moved = false },
+            .{ .args = "{\"url\":\"" ++ page ++ "#/route\"," ++ ok, .moved = true },
+            .{ .args = "{\"url\":\"#/other\"," ++ ok, .moved = true },
+            .{ .args = "{\"url\":\"#/failed\"," ++ bad, .moved = true, .fails = true },
+            // Refused before the jump.
+            .{ .args = "{\"url\":\"#/never\",\"schema\":1}", .moved = false, .fails = true },
+        },
+        &.{
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ bad, .moved = true, .fails = true },
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ ok, .moved = false },
+        },
+        // Fails with a Zig error rather than in-band.
+        &.{
+            .{ .tool = "markdown", .args = "{\"url\":\"" ++ page ++ "\",\"selector\":\"#missing\"}", .moved = true, .fails = true },
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ ok, .moved = false },
+        },
+        // The navigation itself failed, so a retry navigates again.
+        &.{
+            .{ .args = "{\"url\":\"http://localhost:65534/\"," ++ ok, .moved = false, .fails = true },
+            .{ .args = "{\"url\":\"" ++ page ++ "\"," ++ ok, .moved = true },
+        },
+    };
+    for (cases) |steps| {
+        var registry: NodeRegistry = .init(std.testing.allocator);
+        defer registry.deinit();
+        defer if (session.primaryPage()) |p| p.close();
+        for (steps) |step| {
+            errdefer std.debug.print("step: {s} {s}\n", .{ step.tool, step.args });
+            var moved = !step.moved;
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, aa, step.args, .{});
+            const failed = if (call(aa, session, &registry, step.tool, args, .{ .moved = &moved, .source = .user })) |r| r.is_error else |_| true;
+            try std.testing.expectEqual(step.fails, failed);
+            try std.testing.expectEqual(step.moved, moved);
+        }
+    }
+}
+
 test "tools: callPageTool runs the page's WebMCP tools" {
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
@@ -3661,6 +3971,35 @@ test "tools: callPageTool runs the page's WebMCP tools" {
     const nav_args = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"name\":\"navigates\"}", .{});
     const nav = try call(aa, session, &registry, "callPageTool", nav_args, .{ .source = .user });
     try std.testing.expectEqualStrings("leaving\n(Navigated to http://localhost:9582/src/browser/tests/cdp/webmcp_fixture.html, HTTP 200 OK, title: WebMCP CDP fixture)", nav.text);
+}
+
+test "tools: a substituted $LP_* value is put back in the result" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+    const session = testing.test_session;
+    defer if (session.primaryPage()) |page| page.close();
+
+    _ = testing.setenv(@constCast("LP_SCRUB_TEST"), @constCast("hunter22"), 1);
+    defer _ = testing.unsetenv(@constCast("LP_SCRUB_TEST"));
+    // Set but not passed to the call, so the result keeps it.
+    _ = testing.setenv(@constCast("LP_SCRUB_PROTOCOL"), @constCast("HTTP"), 1);
+    defer _ = testing.unsetenv(@constCast("LP_SCRUB_PROTOCOL"));
+
+    const aa = testing.arena_allocator;
+    const goto_args = try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_SCRUB_TEST"}
+    , .{});
+    const nav = try call(aa, session, &registry, "goto", goto_args, .{ .source = .mcp });
+    try std.testing.expectEqualStrings("http://localhost:9582/src/browser/tests/webmcp/page_tools.html?k=$LP_SCRUB_TEST", nav.page_state.?.url);
+    try std.testing.expect(std.mem.find(u8, nav.text, "hunter22") == null);
+    try std.testing.expect(std.mem.find(u8, nav.text, "HTTP 200 OK") != null);
+
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, aa, "{\"name\":\"$LP_SCRUB_TEST\"}", .{});
+    const r = try call(aa, session, &registry, "callPageTool", args, .{ .source = .llm });
+    try std.testing.expectEqualStrings("No WebMCP tool named \"$LP_SCRUB_TEST\" on this page; pageTools lists them.", r.text);
+
+    const from_script = try call(aa, session, &registry, "callPageTool", args, .{ .source = .script });
+    try std.testing.expectEqualStrings("No WebMCP tool named \"hunter22\" on this page; pageTools lists them.", from_script.text);
 }
 
 test "tools: a read tool navigating by url flags an error status" {
@@ -4062,6 +4401,27 @@ test "download: a 204 keeps the file already at path" {
     try std.testing.expectEqual(1, count);
 }
 
+test "download: missing parent directories are created" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    defer testing.test_session.cookie_jar.clearRetainingCapacity();
+
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testing.tmpPath(&tmp, "downloads/nested/redirected.txt");
+
+    const r = try testDownload(&registry, "http://127.0.0.1:9582/download_tool/redirect", path);
+    try std.testing.expect(!r.is_error);
+    try std.testing.expect(std.mem.startsWith(u8, r.text, "saved "));
+
+    const body = try std.Io.Dir.cwd().readFileAlloc(lp.io, path, testing.arena_allocator, .limited(8192));
+    try std.testing.expect(std.mem.find(u8, body, "Lightpanda/") != null);
+}
+
 test "fill: a password is not typed where it would leave in the clear" {
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
@@ -4211,6 +4571,44 @@ test "isEmptyJson: no data in the value" {
     }
 }
 
+test "extract: an invalid selector is named with its field" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+
+    const aa = testing.arena_allocator;
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"schema":{"rows":[{"selector":"body","fields":{"points":"+ tr .score"}}],"btn":"#btn"}}
+    , .{});
+    const r = try call(aa, page.session, &registry, "extract", args, .{ .source = .user });
+    try std.testing.expect(r.is_error);
+    try std.testing.expect(std.mem.find(u8, r.text, "invalid CSS selector \"+ tr .score\" at rows[].points (standard CSS only, matched inside the item)") != null);
+
+    const top = try call(aa, page.session, &registry, "extract", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"schema":{"points":"+ tr .score"}}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(top.is_error);
+    try std.testing.expect(std.mem.find(u8, top.text, "invalid CSS selector \"+ tr .score\" at points (standard CSS only)") != null);
+}
+
+test "extract: navigates to url first" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    const session = testing.test_session;
+    defer if (session.primaryPage()) |page| page.close();
+
+    const aa = testing.arena_allocator;
+    const r = try call(aa, session, &registry, "extract", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"url":"http://localhost:9582/src/browser/tests/mcp_actions.html","schema":{"btn":"#btn"}}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(!r.is_error);
+    try std.testing.expect(r.navigated);
+    try std.testing.expectEqualStrings("{\"btn\":\"Click Me\"}", r.text);
+}
+
 test "extract: no_data when every match holds nothing" {
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
@@ -4232,4 +4630,76 @@ test "extract: no_data when every match holds nothing" {
         try std.testing.expect(!r.is_error);
         try std.testing.expectEqual(no_data, r.no_data);
     }
+}
+
+test "settleAction: fill settles a 0ms timer and skips a timer past the budget" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    var page = try testing.pageTest("mcp_async_popup.html", .{});
+    defer page.close();
+    const session = page.session;
+    const aa = testing.arena_allocator;
+
+    const filled = try call(aa, session, &registry, "fill", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"selector":"#async_fill","value":"hello"}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(!filled.is_error);
+    try std.testing.expect(std.mem.find(u8, filled.text, "title: filled:hello") != null);
+    try std.testing.expectEqual(@as(?u64, null), session.browser.msToNextBlockingTask());
+
+    const slow = try call(aa, session, &registry, "fill", try std.json.parseFromSliceLeaky(std.json.Value, aa,
+        \\{"selector":"#slow_fill","value":"x"}
+    , .{}), .{ .source = .user });
+    try std.testing.expect(!slow.is_error);
+    try std.testing.expect(std.mem.find(u8, slow.text, "title: filled:hello") != null);
+    // The 60 s timer stays queued rather than holding the settle drain open.
+    const next_ms = session.browser.msToNextBlockingTask() orelse return error.MissingTimer;
+    try std.testing.expect(next_ms > 30_000);
+}
+
+test "settleAction: resets NodeRegistry and skips drainActionTasks after in-place root navigation" {
+    var registry: NodeRegistry = .init(std.testing.allocator);
+    defer registry.deinit();
+
+    const page = try testing.pageTest("mcp_async_popup.html", .{});
+    const session = page.session;
+    defer session.closeAllPages();
+
+    const opener_frame = page.frame().?;
+    {
+        var ls: lp.js.Local.Scope = undefined;
+        opener_frame.js.localScope(&ls);
+        defer ls.deinit();
+        try ls.local.eval("window.open('about:blank', 'w');", null);
+    }
+    try std.testing.expect(opener_frame.page.group.isShared());
+    try std.testing.expectEqual(opener_frame, session.currentFrame().?);
+
+    const before_frame_ptr = opener_frame;
+    _ = try registry.register(opener_frame.document.asNode());
+    try std.testing.expectEqual(@as(usize, 1), registry.lookup_by_id.count());
+
+    var scope = beginAction(session);
+    // Generous budget: if `drainActionTasks` mistakenly ran on the new page's
+    // 20 ms interval (`ticking.html`), `settleAction` would hold for the full
+    // budget and advance `#ticks`.
+    scope.settle_budget_ms = 2000;
+    try std.testing.expectEqual(@as(usize, 1), scope.popups);
+
+    {
+        var ls: lp.js.Local.Scope = undefined;
+        opener_frame.js.localScope(&ls);
+        defer ls.deinit();
+        try ls.local.eval("location.href = 'ticking.html';", null);
+    }
+
+    const started = std.Io.Timestamp.now(lp.io, .boot);
+    const settled = try settleAction(session, &registry, scope);
+    const elapsed_ms = started.untilNow(lp.io, .boot).toMilliseconds();
+
+    try std.testing.expectEqual(before_frame_ptr, settled.frame);
+    try std.testing.expect(settled.frame._loader_id != scope.loader_id.?);
+    try std.testing.expectEqual(@as(usize, 0), registry.lookup_by_id.count());
+    try std.testing.expect(elapsed_ms < 1000);
 }

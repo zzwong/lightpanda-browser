@@ -127,7 +127,7 @@ pub const Writer = struct {
     }
 
     fn toJSON(self: *const Writer, w: anytype) !void {
-        const cache_arena = try self.frame.getArena(.medium, "AXNode.IgnoreCache");
+        const cache_arena = try self.frame.getArena("AXNode.IgnoreCache");
         defer cache_arena.release();
         var ignore_cache: IgnoreCache = .{ .allocator = cache_arena.allocator() };
 
@@ -358,13 +358,17 @@ pub const Writer = struct {
         const list_type = parent.as(DOMNode.Element).getTag();
 
         const li = try self.registry.register(li_node);
+        const marker_id = try self.registry.listMarkerId(li);
 
-        // Write the ListMarker node. It has no DOM node, so no
-        // backendDOMNodeId.
+        // Write the ListMarker node with its own backendDOMNodeId, distinct
+        // from its <li>'s (like Chrome's ::marker pseudo-element).
         try w.beginObject();
 
         try w.objectField("nodeId");
-        try writeIdString(try self.registry.listMarkerId(li), w);
+        try writeIdString(marker_id, w);
+
+        try w.objectField("backendDOMNodeId");
+        try w.write(marker_id);
 
         try w.objectField("role");
         try self.writeAXValue(.{ .role = "ListMarker" }, w);
@@ -578,6 +582,39 @@ pub const Writer = struct {
         return props;
     }
 
+    /// Null unless the resolved role is heading. Like Chrome, aria-level wins
+    /// when it is 1-9, unparseable or non-positive values read as 1, and other
+    /// headings fall back to their tag, then to the implicit level 2.
+    pub fn headingLevel(el: *DOMNode.Element, role: []const u8) ?u8 {
+        if (!std.ascii.eqlIgnoreCase(role, "heading")) return null;
+        const raw = el.getAttributeSafe(.wrap("aria-level")) orelse "";
+        if (raw.len != 0) {
+            const level = parseIntLoose(raw) orelse 1;
+            if (level < 1) return 1;
+            if (level <= 9) return @intCast(level);
+        }
+        return switch (el.getTag()) {
+            .h1 => 1,
+            .h2 => 2,
+            .h3 => 3,
+            .h4 => 4,
+            .h5 => 5,
+            .h6 => 6,
+            else => 2,
+        };
+    }
+
+    /// Blink's StringToIntLoose: leading whitespace and trailing garbage are allowed.
+    fn parseIntLoose(raw: []const u8) ?i32 {
+        const s = std.mem.trimStart(u8, raw, &std.ascii.whitespace);
+        var end: usize = 0;
+        if (end < s.len and (s[end] == '+' or s[end] == '-')) end += 1;
+        const digits = end;
+        while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+        if (end == digits) return null;
+        return std.fmt.parseInt(i32, s[0..end], 10) catch null;
+    }
+
     fn writeAXProperties(self: *const Writer, axnode: AXNode, w: anytype) !void {
         const frame = self.frame;
         const dom_node = axnode.dom;
@@ -593,13 +630,11 @@ pub const Writer = struct {
             .cdata => return,
             .element => {
                 const el = dom_node.subtype(DOMNode.Element);
+                const role = try axnode.getRole();
+                if (headingLevel(el, role)) |level| {
+                    try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = level } }, w);
+                }
                 switch (el.getTag()) {
-                    .h1 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 1 } }, w),
-                    .h2 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 2 } }, w),
-                    .h3 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 3 } }, w),
-                    .h4 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 4 } }, w),
-                    .h5 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 5 } }, w),
-                    .h6 => try self.writeAXProperty(.{ .name = .level, .value = .{ .integer = 6 } }, w),
                     .img => {
                         const img = el.as(DOMNode.Element.Html.Image);
                         const uri = try img.getSrc(self.frame);
@@ -743,7 +778,7 @@ pub const Writer = struct {
                 }
 
                 // Resolved roles gate states. Native select/input states are handled above.
-                const aria = ariaProperties(el, try axnode.getRole());
+                const aria = ariaProperties(el, role);
                 if (aria.expanded) |expanded| {
                     try self.writeAXProperty(.{ .name = .expanded, .value = .{ .booleanOrUndefined = expanded } }, w);
                 }
@@ -1360,6 +1395,12 @@ fn writeName(
 fn writeAccessibleNameFallback(node: *DOMNode, writer: *std.Io.Writer, frame: *const Frame) !void {
     var tw: TreeWalker.FlatExcludeSelf = .init(node, .{ .frame = frame });
     while (tw.next()) |child| {
+        if (child.is(DOMNode.Element)) |el| {
+            if (isAriaHidden(el)) {
+                tw.skipChildren();
+                continue;
+            }
+        }
         const parent = child.flatParent(frame).?;
         const in_svg = if (parent.is(DOMNode.Element)) |p| p.getTag() == .svg else false;
         if (in_svg and parent != node) {
@@ -1543,7 +1584,11 @@ fn writeLabelName(
     }
 
     if (Label.findWrappingLabel(el)) |wrap_label| {
-        if (try writeLabelInnerText(temp_arena, wrap_label, frame, w)) return .label_wrap;
+        if (wrap_label.is(Label)) |label| {
+            if (label.getControl() == el) {
+                if (try writeLabelInnerText(temp_arena, wrap_label, frame, w)) return .label_wrap;
+            }
+        }
     }
 
     return null;
@@ -1991,7 +2036,7 @@ test "AXNode: writer" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2064,7 +2109,7 @@ test "AXNode: writer prunes hidden and resolves labels" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2147,7 +2192,7 @@ test "AXNode: Writer query filters by role" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2190,6 +2235,30 @@ test "AXNode: role attribute token list" {
     try testing.expectEqual("heading", try AXNode.fromNode(child).getRole());
 }
 
+test "AXNode: heading level honors aria-level like Chrome" {
+    var page = try testing.pageTest("cdp/accname.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    const div = try frame.window._document.createElement("div", null, frame);
+    try Frame.parse.htmlAsChildren(frame, div.asNode(),
+        \\<h3></h3><h3 aria-level="5"></h3><div role="heading" aria-level="4"></div>
+        \\<div role="Heading"></div><h2 aria-level="10"></h2><div role="heading" aria-level="10"></div>
+        \\<div role="heading" aria-level="0"></div><h4 aria-level="abc"></h4><h4 aria-level=" +3x"></h4>
+        \\<h5 aria-level=""></h5><h1 role="button" aria-level="3"></h1><div aria-level="3"></div>
+    );
+
+    const expected = [_]?u8{ 3, 5, 4, 2, 2, 2, 1, 1, 3, 5, null, null };
+    var child = div.firstElementChild();
+    for (expected) |level| {
+        const el = child.?;
+        const role = try AXNode.fromNode(el.asNode()).getRole();
+        try testing.expectEqual(level, AXNode.Writer.headingLevel(el, role));
+        child = el.nextElementSibling();
+    }
+    try testing.expectEqual(null, child);
+}
+
 test "AXNode: writer maps password input to textbox" {
     var registry = NodeRegistry.init(testing.allocator);
     defer registry.deinit();
@@ -2226,7 +2295,7 @@ test "AXNode: writer maps password input to textbox" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2277,7 +2346,7 @@ test "AXNode: writer reports the current checked state, not the attribute" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2308,7 +2377,7 @@ test "AXNode: Writer query filters by accessible name" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2342,7 +2411,7 @@ test "AXNode: Writer query and subtree root see a hiding ancestor" {
 
     const frame = page.frame().?;
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     var writer: Writer = .{
@@ -2387,7 +2456,7 @@ test "AXNode: Writer query combined role+name filter promotes hidden-input label
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     // Fixture has a CSS-hidden checkbox `<input id="toggle-switch" ...>` plus
@@ -2436,7 +2505,7 @@ test "AXNode: Writer query no match returns empty array" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2510,7 +2579,7 @@ test "AXNode: writer prunes children when root is hidden" {
     const el = (try frame.window._document.querySelector(.wrap("#d-none"), frame)).?;
     const node = try registry.register(el.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2535,7 +2604,7 @@ test "AXNode: writer depth cuts every branch at the same level" {
     const frame = page.frame().?;
     const node = try registry.register(frame.window._document.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     // document(0) > html(1) > body(2) > div, ul, button(3) > p, li, text(4) > text(5)
@@ -2633,7 +2702,7 @@ test "AXNode: aria-hidden is case-insensitive" {
 
     const node = try registry.register(root.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2658,7 +2727,7 @@ test "AXNode: custom ARIA states and tabindex focusability" {
 
     const frame = page.frame().?;
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const node = try registry.register(frame.window._document.asNode());
@@ -2766,7 +2835,7 @@ test "AXNode: writer walks the flat tree" {
     const doc = frame.window._document;
 
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = try registry.register(doc.asNode()),
@@ -2799,4 +2868,37 @@ test "AXNode: writer walks the flat tree" {
             break;
         }
     } else return error.HostNotFound;
+}
+
+test "AXNode: wrapping <label> only names its labeled control" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+
+    const frame = page.frame().?;
+    {
+        var ls: @import("../../browser/js/js.zig").Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\document.body.innerHTML =
+            \\  '<label for="phone">Phone <input id="phone"> <button id="fr">France</button> <button id="es">Spain</button></label>' +
+            \\  '<label>Name <input id="name"> <button id="clear">Clear</button></label>';
+        , null);
+    }
+    const doc = frame.window._document;
+    var labels: Label.LabelByForIndex = .{};
+
+    const cases = [_]struct { id: []const u8, expected: []const u8 }{
+        .{ .id = "phone", .expected = "Phone France Spain" },
+        .{ .id = "fr", .expected = "France" },
+        .{ .id = "es", .expected = "Spain" },
+        .{ .id = "name", .expected = "Name Clear" },
+        .{ .id = "clear", .expected = "Clear" },
+    };
+    for (cases) |c| {
+        const el = doc.getElementById(c.id).?;
+        const axn = AXNode.fromNode(el.asNode());
+        const name = try axn.getName(frame, testing.arena_allocator, &labels);
+        try testing.expectEqual(c.expected, name.?);
+    }
 }

@@ -51,6 +51,12 @@ base: *EventManagerBase,
 // 'load' event (e.g. amazon product page has no listener and ~350 resources)
 has_dom_load_listener: bool,
 
+// How many of the user's clicks and key presses are being dispatched,
+// listeners and default action included (see isActivation). What runs
+// meanwhile is the user's doing: a click() from a click listener, or a
+// label's, can open a file chooser.
+activation_depth: u32 = 0,
+
 pub fn init(base: *EventManagerBase, frame: *Frame) EventManager {
     return .{
         .base = base,
@@ -186,6 +192,30 @@ pub fn hasHandler(self: *EventManager, target: *EventTarget, typ: []const u8) bo
     return self.base.hasHandler(target, typ);
 }
 
+// Whether event is a click or key press of the user's. Most trusted events
+// aren't: a page's load events, or the pointer moving, don't let a script open
+// a file chooser in Chrome.
+fn isActivation(event: *const Event) bool {
+    if (event._is_trusted == false) {
+        return false;
+    }
+    const types: std.StaticStringMap(void) = .initComptime(.{
+        .{ "pointerdown", {} },
+        .{ "mousedown", {} },
+        .{ "pointerup", {} },
+        .{ "mouseup", {} },
+        .{ "touchend", {} },
+        .{ "click", {} },
+        .{ "dblclick", {} },
+        .{ "auxclick", {} },
+        .{ "contextmenu", {} },
+        .{ "keydown", {} },
+        .{ "keypress", {} },
+        .{ "keyup", {} },
+    });
+    return types.has(event._type_string.str());
+}
+
 fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
     const target_et = target.asEventTarget();
     event._target = target_et;
@@ -215,6 +245,13 @@ fn dispatchNode(self: *EventManager, target: *Node, event: *Event) !void {
     }
 
     const frame = self.frame;
+
+    // Declared before the default action's defer, so it lasts through it.
+    const activation = isActivation(event);
+    if (activation) self.activation_depth += 1;
+    defer if (activation) {
+        self.activation_depth -= 1;
+    };
 
     var was_handled = false;
 
@@ -458,17 +495,7 @@ fn dispatchPhase(self: *EventManager, listeners: TargetListeners, current_target
 
     // Track dispatch depth for deferred removal
     base.dispatch_depth += 1;
-    defer {
-        base.dispatch_depth -= 1;
-        // Only destroy deferred listeners when we exit the outermost dispatch
-        if (base.dispatch_depth == 0) {
-            for (base.deferred_removals.items) |removal| {
-                removal.list.remove(&removal.listener.node);
-                base.destroyListener(removal.listener);
-            }
-            base.deferred_removals.clearRetainingCapacity();
-        }
-    }
+    defer base.endDispatch();
 
     // Use the last listener in the list as sentinel - listeners added during dispatch will be after it
     const last_node = list.last orelse return;

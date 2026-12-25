@@ -21,8 +21,9 @@
 //! svg/Angle, webapi/CSS, StyleManager's font-size resolution) map the
 //! result onto their own domain, rejecting units that don't apply.
 //!
-//! css/MediaQuery keeps its own parser on purpose: MQ4 is fail-closed and
-//! deliberately more restrictive than this lenient attribute-value lexer.
+//! css/MediaQuery keeps its own tokenizing on purpose (MQ4 is fail-closed and
+//! deliberately more restrictive than this lenient attribute-value lexer)
+//! but shares the unit table.
 
 const std = @import("std");
 
@@ -40,6 +41,8 @@ pub const Unit = enum {
     pc,
     vh,
     vw,
+    vmin,
+    vmax,
     deg,
     rad,
     grad,
@@ -56,6 +59,15 @@ const WHITESPACE = " \t\r\n\x0c";
 // Longer suffixes first: "5grad" must not match the "rad" entry, nor "2rem"
 // the "em" one.
 const suffixes = [_]struct { []const u8, Unit }{
+    // Before "in": "10vmin" ends in it too
+    .{ "svmin", .vmin },
+    .{ "lvmin", .vmin },
+    .{ "dvmin", .vmin },
+    .{ "svmax", .vmax },
+    .{ "lvmax", .vmax },
+    .{ "dvmax", .vmax },
+    .{ "vmin", .vmin },
+    .{ "vmax", .vmax },
     .{ "turn", .turn },
     .{ "grad", .grad },
     .{ "deg", .deg },
@@ -70,8 +82,25 @@ const suffixes = [_]struct { []const u8, Unit }{
     .{ "in", .in },
     .{ "pt", .pt },
     .{ "pc", .pc },
+    // With no retractable browser chrome, the small, large and dynamic
+    // viewports are all the default one. Block and inline (vb, vi) are its
+    // height and width: text runs left to right, top to bottom.
+    .{ "svh", .vh },
+    .{ "lvh", .vh },
+    .{ "dvh", .vh },
+    .{ "svw", .vw },
+    .{ "lvw", .vw },
+    .{ "dvw", .vw },
+    .{ "svb", .vh },
+    .{ "lvb", .vh },
+    .{ "dvb", .vh },
+    .{ "svi", .vw },
+    .{ "lvi", .vw },
+    .{ "dvi", .vw },
     .{ "vh", .vh },
     .{ "vw", .vw },
+    .{ "vb", .vh },
+    .{ "vi", .vw },
 };
 
 /// The unit a suffix names (`px`, `rem`, `%`...), any case.
@@ -147,6 +176,20 @@ test "css units: parse" {
     try testing.expectEqual(Parsed{ .value = 100, .unit = .grad }, try parse("100grad"));
     try testing.expectEqual(Parsed{ .value = 0.5, .unit = .turn }, try parse("0.5turn"));
     try testing.expectEqual(Parsed{ .value = 50, .unit = .vh }, try parse("50vh"));
+    try testing.expectEqual(Parsed{ .value = 100, .unit = .vh }, try parse("100dvh"));
+    try testing.expectEqual(Parsed{ .value = 75, .unit = .vw }, try parse("75DVW"));
+    try testing.expectEqual(Parsed{ .value = 10, .unit = .vmin }, try parse("10vmin"));
+    try testing.expectEqual(Parsed{ .value = 5, .unit = .vmax }, try parse("5VMAX"));
+    try testing.expectEqual(Parsed{ .value = 20, .unit = .vmin }, try parse("20dvmin"));
+    try testing.expectEqual(Parsed{ .value = 50, .unit = .vh }, try parse("50svh"));
+    try testing.expectEqual(Parsed{ .value = 50, .unit = .vh }, try parse("50lvh"));
+    try testing.expectEqual(Parsed{ .value = 25, .unit = .vw }, try parse("25svw"));
+    try testing.expectEqual(Parsed{ .value = 25, .unit = .vw }, try parse("25lvw"));
+    try testing.expectEqual(Parsed{ .value = 100, .unit = .vh }, try parse("100vb"));
+    try testing.expectEqual(Parsed{ .value = 100, .unit = .vh }, try parse("100dvb"));
+    try testing.expectEqual(Parsed{ .value = 50, .unit = .vh }, try parse("50svb"));
+    try testing.expectEqual(Parsed{ .value = 50, .unit = .vw }, try parse("50vi"));
+    try testing.expectEqual(Parsed{ .value = 50, .unit = .vw }, try parse("50lvi"));
 
     // surrounding whitespace, and the historical leniency between number
     // and suffix, are both accepted

@@ -22,9 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const Element = @import("../Element.zig");
-const GenericIterator = @import("iterator.zig").Entry;
 
-const log = lp.log;
 const String = lp.String;
 
 pub const DOMTokenList = @This();
@@ -52,10 +50,6 @@ pub const Attribute = enum {
     }
 };
 
-pub const KeyIterator = GenericIterator(Iterator, "0");
-pub const ValueIterator = GenericIterator(Iterator, "1");
-pub const EntryIterator = GenericIterator(Iterator, null);
-
 const Lookup = std.StringArrayHashMapUnmanaged(void);
 
 const WHITESPACE = " \t\n\r\x0C";
@@ -66,7 +60,7 @@ pub fn length(self: *const DOMTokenList, frame: *Frame) !u32 {
 }
 
 // TODO: soooo..inefficient
-pub fn item(self: *const DOMTokenList, index: usize, frame: *Frame) !?[]const u8 {
+pub fn item(self: *const DOMTokenList, index: u32, frame: *Frame) !?[]const u8 {
     var i: usize = 0;
 
     const allocator = frame.local_arena;
@@ -250,66 +244,6 @@ pub fn setValue(self: *DOMTokenList, value: String, frame: *Frame) !void {
     try self._element.setAttribute(self._attribute.name(), value, frame);
 }
 
-pub fn keys(self: *DOMTokenList, frame: *Frame) !*KeyIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn values(self: *DOMTokenList, frame: *Frame) !*ValueIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn entries(self: *DOMTokenList, frame: *Frame) !*EntryIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-pub fn forEach(self: *DOMTokenList, cb_: js.Function, js_this_: ?js.Object, frame: *Frame) !void {
-    const cb = if (js_this_) |js_this| try cb_.withThis(js_this) else cb_;
-
-    const allocator = frame.call_arena;
-
-    var i: i32 = 0;
-    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
-
-    // if the attribute changes, we need to limit the iteration to the
-    // initial length. We lazily capture that, since it probably won't be needed
-    var limit: ?usize = null;
-    var value = self.getValue();
-    var it = std.mem.tokenizeAny(u8, value, WHITESPACE);
-    while (it.next()) |token| {
-        const gop = try seen.getOrPut(allocator, token);
-        if (gop.found_existing) {
-            continue;
-        }
-        if (limit != null and limit.? <= i) {
-            return;
-        }
-
-        var caught: js.TryCatch.Caught = .{};
-        cb.tryCall(void, .{ token, i, self }, &caught) catch |err| {
-            frame.page.recordJsError(err);
-            log.debug(.js, "forEach callback", .{ .caught = caught, .source = "DOMTokenList" });
-            return;
-        };
-        i += 1;
-
-        const new_value = self.getValue();
-        if (new_value.ptr != value.ptr) {
-            if (limit == null) {
-                // `it` is still on the original value; seen holds its first i tokens
-                while (it.next()) |t| try seen.put(allocator, t, {});
-                limit = seen.count();
-            }
-            value = new_value;
-            it = std.mem.tokenizeAny(u8, value, WHITESPACE);
-            seen.clearRetainingCapacity();
-            while (seen.count() < i) {
-                const t = it.next() orelse return;
-                try seen.put(allocator, t, {});
-            }
-        }
-    }
-}
-
 fn getTokens(self: *const DOMTokenList, allocator: std.mem.Allocator) !Lookup {
     const value = self.getValue();
     if (value.len == 0) {
@@ -348,20 +282,6 @@ fn updateAttribute(self: *DOMTokenList, tokens: Lookup, frame: *Frame) !void {
     }
 }
 
-const Iterator = struct {
-    index: u32 = 0,
-    list: *DOMTokenList,
-
-    const Entry = struct { u32, []const u8 };
-
-    pub fn next(self: *Iterator, frame: *Frame) !?Entry {
-        const index = self.index;
-        const node = try self.list.item(index, frame) orelse return null;
-        self.index = index + 1;
-        return .{ index, node };
-    }
-};
-
 pub const JsApi = struct {
     pub const bridge = js.Bridge(DOMTokenList);
 
@@ -371,13 +291,7 @@ pub const JsApi = struct {
     };
 
     pub const length = bridge.accessor(DOMTokenList.length, null, .{});
-    pub const item = bridge.function(_item, .{});
-    fn _item(self: *const DOMTokenList, index: i32, frame: *Frame) !?[]const u8 {
-        if (index < 0) {
-            return null;
-        }
-        return self.item(@intCast(index), frame);
-    }
+    pub const item = bridge.function(DOMTokenList.item, .{});
 
     pub const contains = bridge.function(DOMTokenList.contains, .{});
     pub const supports = bridge.function(DOMTokenList.supports, .{});
@@ -387,10 +301,6 @@ pub const JsApi = struct {
     pub const replace = bridge.function(DOMTokenList.replace, .{ .ce_reactions = true });
     pub const value = bridge.accessor(DOMTokenList.getValue, DOMTokenList.setValue, .{ .ce_reactions = true });
     pub const toString = bridge.function(DOMTokenList.getValue, .{});
-    pub const keys = bridge.function(DOMTokenList.keys, .{});
-    pub const values = bridge.function(DOMTokenList.values, .{});
-    pub const entries = bridge.function(DOMTokenList.entries, .{});
-    pub const symbol_iterator = bridge.iterator(DOMTokenList.values, .{});
-    pub const forEach = bridge.function(DOMTokenList.forEach, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = true });
     pub const @"[]" = bridge.indexed(DOMTokenList.item, null, .{ .null_as_undefined = true });
 };

@@ -107,7 +107,7 @@ pub const Usages = struct {
 /// slices (`_key`, `_algorithm.hash`, `_algorithm.public_exponent`). `_algorithm.name` and `_named_curve`
 /// are expected to be static strings. Takes ownership of `_vary.pkey`.
 pub fn init(exec: *const Execution, key: CryptoKey) !*CryptoKey {
-    const arena = try exec.getArena(.tiny, "CryptoKey");
+    const arena = try exec.getArena("CryptoKey");
     errdefer arena.release();
 
     const self = try arena.create(CryptoKey);
@@ -140,22 +140,22 @@ pub fn structuredSerialize(self: *const CryptoKey, writer: *js.StructuredWriter)
     writer.writeUint32(@backingInt(self._kind));
     writer.writeUint32(@intFromBool(self._extractable));
     writer.writeUint32(self._usages);
-    writer.writeBytes(self._key);
+    try writer.writeBytes(self._key);
 
     const algorithm = self._algorithm;
-    writer.writeBytes(algorithm.name);
-    writeOptional(writer, algorithm.hash);
-    writeOptional(writer, algorithm.named_curve);
-    writeOptional(writer, algorithm.modulus_length);
-    writeOptional(writer, algorithm.length);
-    writeOptional(writer, algorithm.public_exponent);
+    try writer.writeBytes(algorithm.name);
+    try writeOptional(writer, algorithm.hash);
+    try writeOptional(writer, algorithm.named_curve);
+    try writeOptional(writer, algorithm.modulus_length);
+    try writeOptional(writer, algorithm.length);
+    try writeOptional(writer, algorithm.public_exponent);
 
     switch (self._vary) {
         .pkey => |pkey| {
             const der = common.pkeyDer(pkey, self._kind == .public, writer.local.call_arena) catch return error.DataClone;
-            writer.writeBytes(der);
+            try writer.writeBytes(der);
         },
-        .none, .digest => writer.writeBytes(""),
+        .none, .digest => try writer.writeBytes(""),
     }
 }
 
@@ -165,7 +165,7 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*Crypto
     const extractable = try reader.readUint32() != 0;
     const usages: u8 = std.math.cast(u8, try reader.readUint32()) orelse return error.DataClone;
 
-    const arena = try page.getArena(.tiny, "CryptoKey");
+    const arena = try page.getArena("CryptoKey");
     errdefer arena.release();
 
     const key = try arena.dupe(u8, try reader.readBytes());
@@ -206,7 +206,7 @@ pub fn structuredDeserialize(reader: *js.StructuredReader, page: *Page) !*Crypto
 }
 
 /// An optional member: a flag, then the value if there's one.
-fn writeOptional(writer: *js.StructuredWriter, value: anytype) void {
+fn writeOptional(writer: *js.StructuredWriter, value: anytype) !void {
     const v = value orelse {
         writer.writeUint32(0);
         return;
@@ -215,7 +215,7 @@ fn writeOptional(writer: *js.StructuredWriter, value: anytype) void {
     if (@TypeOf(v) == u32) {
         writer.writeUint32(v);
     } else {
-        writer.writeBytes(v);
+        try writer.writeBytes(v);
     }
 }
 

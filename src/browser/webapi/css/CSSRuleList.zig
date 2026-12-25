@@ -21,13 +21,12 @@ const Frame = @import("../../Frame.zig");
 const RuleStore = @import("../../css/RuleStore.zig");
 
 const CSSRule = @import("CSSRule.zig");
-const GenericIterator = @import("../collections/iterator.zig").Entry;
 
 /// A view of a RuleStore: a sheet's rules, or a style rule's nested ones.
 const CSSRuleList = @This();
 
 pub fn registerTypes() []const type {
-    return &.{ CSSRuleList, ValueIterator };
+    return &.{CSSRuleList};
 }
 
 _store: *RuleStore,
@@ -50,30 +49,13 @@ fn length(self: *const CSSRuleList, frame: *Frame) !u32 {
     return (try self.parsedStore(frame)).length();
 }
 
-fn item(self: *const CSSRuleList, index: usize, frame: *Frame) !?*CSSRule {
+fn item(self: *const CSSRuleList, index: u32, frame: *Frame) !?*CSSRule {
     const store = try self.parsedStore(frame);
     if (index >= store.length()) {
         return null;
     }
     return try store._sheet.ruleView(store, @intCast(index), frame);
 }
-
-fn values(self: *CSSRuleList, frame: *Frame) !*ValueIterator {
-    return .init(.{ .list = self }, frame);
-}
-
-const ValueIterator = GenericIterator(Iterator, null);
-
-const Iterator = struct {
-    index: u32 = 0,
-    list: *CSSRuleList,
-
-    pub fn next(self: *Iterator, frame: *Frame) !?*CSSRule {
-        const rule = try self.list.item(self.index, frame) orelse return null;
-        self.index += 1;
-        return rule;
-    }
-};
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(CSSRuleList);
@@ -86,5 +68,6 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(CSSRuleList.length, null, .{});
     pub const @"[]" = bridge.indexed(CSSRuleList.item, null, .{ .null_as_undefined = true });
-    pub const symbol_iterator = bridge.iterator(CSSRuleList.values, .{});
+    pub const item = bridge.function(CSSRuleList.item, .{});
+    pub const array_iterator = bridge.arrayIterator(.{ .iterable = false });
 };

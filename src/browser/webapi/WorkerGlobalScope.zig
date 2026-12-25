@@ -76,7 +76,6 @@ _http_owner: HttpClient.Owner,
 
 arena: Allocator,
 _call_arena: *lp.Arena,
-_local_arena: *lp.Arena,
 call_arena: Allocator,
 local_arena: Allocator,
 url: [:0]const u8,
@@ -146,11 +145,8 @@ pub fn init(
 ) !*@TypeOf(leaf_value) {
     const session = frame._session;
 
-    const call_arena = try session.getArena(.small, "WorkerGlobalScope.call_arena");
+    const call_arena = try session.getArena("WorkerGlobalScope.call_arena");
     errdefer call_arena.release();
-
-    const local_arena = try session.getArena(.small, "WorkerGlobalScope.local_arena");
-    errdefer local_arena.release();
 
     const factory = frame._factory;
     const leaf = try Factory.chainedWithAllocator(arena, .{
@@ -162,9 +158,8 @@ pub fn init(
             ._secure_context = tag == .service or frame.isSecureContext(),
             .js = undefined,
             ._call_arena = call_arena,
-            ._local_arena = local_arena,
             .call_arena = call_arena.allocator(),
-            .local_arena = local_arena.allocator(),
+            .local_arena = session.browser.env.local_arena,
             ._frame = frame.handle(),
             .page = frame.page,
             ._session = session,
@@ -176,7 +171,7 @@ pub fn init(
             ._frame_id = frame_id,
             ._loader_id = loader_id,
             ._document_frame_id = frame._frame_id,
-            ._event_manager = .init(arena),
+            ._event_manager = .init(session.browser.app.allocator),
             ._script_manager = undefined,
             ._location = .{ ._url = url },
             ._performance = try .init(factory, arena),
@@ -198,7 +193,6 @@ pub fn init(
 
     self.js = try session.browser.env.createWorkerContext(self, .{
         .call_arena = call_arena.allocator(),
-        .local_arena = local_arena.allocator(),
         .identity_arena = arena,
         .identity = &self._identity,
     });
@@ -231,12 +225,12 @@ pub fn deinit(self: *WorkerGlobalScope) void {
     }
 
     self._identity.deinit();
+    self._event_manager.deinit();
     self._script_manager.deinit();
 
     page.revokeBlobUrlsFor(self._frame_id);
     browser.env.destroyContext(self.js);
     self._call_arena.release();
-    self._local_arena.release();
 }
 
 pub fn base(self: *const WorkerGlobalScope) [:0]const u8 {
@@ -372,7 +366,7 @@ fn importScripts(self: *WorkerGlobalScope, urls: JS.Variadic([:0]const u8)) !voi
 
     const session = self._session;
     // HttpClient will take out a larger arena for the body, if necessary
-    const arena = try session.getArena(.small, "importScript");
+    const arena = try session.getArena("importScript");
     defer arena.release();
 
     for (urls.values) |url| {
@@ -490,7 +484,7 @@ pub fn reportException(self: *WorkerGlobalScope, thrown: JS.Thrown) !void {
 }
 
 pub fn fetch(_: *const WorkerGlobalScope, input: Fetch.Input, options: ?Fetch.InitOpts, exec: *const JS.Execution) !JS.Promise {
-    return Fetch.init(input, options, exec);
+    return Fetch.init(input, options, exec.js.local.?, exec);
 }
 
 fn queueMicrotask(self: *WorkerGlobalScope, cb: JS.Function) void {

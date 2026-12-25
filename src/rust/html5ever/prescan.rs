@@ -39,6 +39,7 @@ const KIND_SCRIPT: u32 = 0;
 const KIND_MODULE: u32 = 1;
 const KIND_BASE: u32 = 2;
 const KIND_STYLESHEET: u32 = 3;
+const KIND_SCRIPT_DEFERRED: u32 = 4;
 
 pub type PrescanCallback =
     extern "C" fn(ctx: *mut c_void, kind: u32, url: *const c_uchar, url_len: usize);
@@ -50,6 +51,30 @@ struct PrescanSink {
     base_seen: Cell<bool>,
     // Scripts inside <template> are inert until cloned; don't fetch them.
     template_depth: Cell<u32>,
+}
+
+// https://mimesniff.spec.whatwg.org/#javascript-mime-type
+// Keep in sync with Mime.isJavaScriptEssence in src/browser/Mime.zig.
+fn is_javascript_type(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
 }
 
 impl PrescanSink {
@@ -64,9 +89,9 @@ impl PrescanSink {
     }
 
     fn scan_script(&self, tag: &Tag) {
-        // Mirrors ScriptManager.addFromElement: nomodule scripts and a blank
-        // src are skipped, and only classic javascript and module types are
-        // fetched.
+        // Mirrors ScriptManager.addFromElement and scriptKind: nomodule
+        // scripts and a blank src are skipped, and only classic javascript and
+        // module types are fetched.
         if Self::attr(tag, &local_name!("nomodule")).is_some() {
             return;
         }
@@ -78,13 +103,18 @@ impl PrescanSink {
             return;
         }
         let kind = match Self::attr(tag, &local_name!("type")) {
-            None => KIND_SCRIPT,
+            None => match Self::attr(tag, &local_name!("language")) {
+                Some(attr)
+                    if !attr.value.is_empty()
+                        && !is_javascript_type(&format!("text/{}", &*attr.value)) =>
+                {
+                    return;
+                }
+                _ => KIND_SCRIPT,
+            },
             Some(attr) => {
                 let t: &str = &attr.value;
-                if t.is_empty()
-                    || t.eq_ignore_ascii_case("application/javascript")
-                    || t.eq_ignore_ascii_case("text/javascript")
-                {
+                if t.is_empty() || is_javascript_type(t.trim_matches(html_space)) {
                     KIND_SCRIPT
                 } else if t.eq_ignore_ascii_case("module") {
                     KIND_MODULE
@@ -93,7 +123,12 @@ impl PrescanSink {
                 }
             }
         };
-        self.emit(kind, &src.value);
+        // An async or defer classic script doesn't block the parser. Modules
+        // never do, and Chrome doesn't tell them apart.
+        let deferred = kind == KIND_SCRIPT
+            && (Self::attr(tag, &local_name!("async")).is_some()
+                || Self::attr(tag, &local_name!("defer")).is_some());
+        self.emit(if deferred { KIND_SCRIPT_DEFERRED } else { kind }, &src.value);
     }
 
     fn scan_link(&self, tag: &Tag) {

@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const lp = @import("lightpanda");
+const truncateUtf8 = @import("../string.zig").truncateUtf8;
 
 const App = @import("../App.zig");
 const Config = @import("../Config.zig");
@@ -46,7 +47,7 @@ const PageGroup = @import("PageGroup.zig");
 pub const Runner = @import("Runner.zig");
 
 const log = lp.log;
-const ArenaPool = App.ArenaPool;
+const ArenaFactory = App.ArenaFactory;
 const QueuedNavigation = Frame.QueuedNavigation;
 
 // A Session represents a browsing context group (cookie jar, session storage,
@@ -79,7 +80,7 @@ cookie_jar: storage.Cookie.Jar,
 inject_scripts: []const []const u8 = &.{},
 
 // Shared allocator. Used by Session itself and borrowed by Pages.
-arena_pool: *ArenaPool,
+arena_factory: *ArenaFactory,
 
 // All live top-level Pages, popups included, oldest first: a replacement
 // takes its page's slot, so pages[0] stays the first page opened. During a
@@ -134,6 +135,8 @@ loader_id_gen: u32 = 0,
 // leaving the listener off keeps the buffer at zero bytes.
 _console_messages: std.Io.Writer.Allocating,
 _console_capture: bool = false,
+_console_last_url_start: usize = 0,
+_console_last_url_len: usize = 0,
 
 // configured external resources (images, stylesheet, worker, iframe) to load
 load_resources: Config.LoadResources,
@@ -186,17 +189,18 @@ pub fn isCancelled(self: *const Session) bool {
 }
 
 const max_console_bytes = 64 * 1024;
+const max_console_url_bytes = 512;
 
 pub fn init(self: *Session, browser: *Browser, notification: *Notification) !void {
     const allocator = browser.app.allocator;
-    const arena_pool = browser.arena_pool;
+    const arena_factory = browser.arena_factory;
 
-    const arena = try arena_pool.acquire(.small, "Session");
+    const arena = try arena_factory.acquire("Session");
     errdefer arena.release();
 
     self.* = .{
         .arena = arena,
-        .arena_pool = arena_pool,
+        .arena_factory = arena_factory,
         .storage_shed = .{},
         .idb = IdbManager.init(allocator),
         .cache_store = CacheStore.init(allocator),
@@ -306,15 +310,38 @@ fn onConsoleMessage(ctx: *anyopaque, msg: *const Notification.ConsoleMessage) !v
     const start = aw.written().len;
     if (start >= max_console_bytes) return;
 
+    const raw_url = if (self.findFrameByFrameId(msg.frame_id)) |frame|
+        if (frame.page.frame.url.len > 0) frame.page.frame.url else "about:blank"
+    else
+        "unknown";
+    const page_url = truncateUtf8(raw_url, max_console_url_bytes);
+    const last_url: ?[]const u8 = if (self._console_last_url_len > 0)
+        aw.written()[self._console_last_url_start .. self._console_last_url_start + self._console_last_url_len]
+    else
+        null;
+    const need_header = last_url == null or !std.mem.eql(u8, last_url.?, page_url);
+
     // Format into a scratch buffer sized to the remaining budget so a single
     // 10 MB `console.log` can't bust the cap before the post-hoc check fires.
     const remaining = max_console_bytes - start;
     var scratch_buf: [max_console_bytes]u8 = undefined;
     var scratch: std.Io.Writer = .fixed(scratch_buf[0..remaining]);
+    if (need_header) {
+        scratch.print("--- {s} ---\n", .{page_url}) catch return;
+    }
+    const header_end = scratch.buffered().len;
     appendConsoleMessageInner(&scratch, msg) catch {};
+    // Don't emit a page header with zero message bytes after it.
+    if (need_header and scratch.buffered().len == header_end) return;
+
     aw.writer.writeAll(scratch.buffered()) catch {
         aw.shrinkRetainingCapacity(start);
+        return;
     };
+    if (need_header) {
+        self._console_last_url_start = start + 4;
+        self._console_last_url_len = page_url.len;
+    }
 }
 
 fn appendConsoleMessageInner(w: *std.Io.Writer, msg: *const Notification.ConsoleMessage) !void {
@@ -332,6 +359,8 @@ fn appendConsoleMessageInner(w: *std.Io.Writer, msg: *const Notification.Console
 pub fn drainConsoleMessages(self: *Session) []const u8 {
     const text = self._console_messages.written();
     self._console_messages.clearRetainingCapacity();
+    self._console_last_url_start = 0;
+    self._console_last_url_len = 0;
     return text;
 }
 
@@ -491,8 +520,9 @@ pub const OpenPopupOpts = struct {
     initiator_origin: ?[]const u8, // The origin of the frame that opens it.
 };
 
-// A new top-level browsing context, opened by `opener_page`'s script
-pub fn openPopup(self: *Session, opener_page: *Page, opts: OpenPopupOpts) !*Frame {
+// A new top-level browsing context, opened by `opener`'s script
+pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
+    const opener_page = opener.page;
     const frame_id = self.nextFrameId();
     const group = if (opts.opener != null) opener_page.group else null;
     const popup = try self.installNewActivePage(frame_id, group, null);
@@ -518,6 +548,7 @@ pub fn openPopup(self: *Session, opener_page: *Page, opts: OpenPopupOpts) !*Fram
     // the tools count them: a popup that never opened mustn't be one
     errdefer _ = owner.popups.pop();
     page.popup_owner = owner.frame._frame_id;
+    self.notification.dispatch(.popup_opened, &.{ .popup = popup, .opener = opener });
 
     popup.navigate(opts.url, .{ .reason = .script, .initiator_origin = opts.initiator_origin }) catch |err| {
         log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
@@ -548,25 +579,30 @@ fn processClosingPages(self: *Session) bool {
     // A page closed another way since (CDP, a replacement's commit) left the
     // list (queuePageDestruction). Popped, since closing one can remove others.
     while (self._closing_pages.pop()) |page| {
-        self.notification.dispatch(.frame_remove, .{ .frame_id = page.frame._frame_id, .closing = true });
-        if (page.replacement) |pending| {
-            self.discardPendingPage(pending);
-        }
-        self.removePageFromList(page);
-
-        if (page.group.isShared() == false) {
-            self.queuePageDestruction(page);
-            continue;
-        }
-        // The other Pages' JS can still use its Window: its frames stay until
-        // the group goes.
-        page.group.forgetOpener(page.frame.window);
-        page.group.parkPage(page) catch |err| {
-            log.err(.browser, "park closed popup", .{ .err = err });
-            self.queuePageDestruction(page);
-        };
+        self.removeClosedPage(page);
     }
     return true;
+}
+
+// Takes `page`, whose frames were closed (Frame.close), out of the session.
+fn removeClosedPage(self: *Session, page: *Page) void {
+    self.notification.dispatch(.frame_remove, .{ .frame_id = page.frame._frame_id, .closing = true });
+    if (page.replacement) |pending| {
+        self.discardPendingPage(pending);
+    }
+    self.removePageFromList(page);
+
+    if (page.group.isShared() == false) {
+        self.queuePageDestruction(page);
+        return;
+    }
+    // The other Pages' JS can still use its Window: its frames stay until
+    // the group goes.
+    page.group.forgetOpener(page.frame.window);
+    page.group.parkPage(page) catch |err| {
+        log.err(.browser, "park closed popup", .{ .err = err });
+        self.queuePageDestruction(page);
+    };
 }
 
 // Tear down the live page for `frame_id` and any in-flight replacement.
@@ -574,12 +610,23 @@ pub fn closePage(self: *Session, frame_id: u32) void {
     const live = self.livePage(frame_id) orelse return;
 
     // Its popups go with it. Chrome keeps them open, as tabs of their own,
-    // but ours aren't targets a client can see or close yet (CDP, BiDi), and
-    // the agent's tools would fall back to one as pages[0].
+    // but ours aren't BiDi contexts yet, and the agent's tools would fall
+    // back to one as pages[0].
     for (live.popups.items) |popup_id| {
         if (popup_id != frame_id) {
             self.closePage(popup_id);
         }
+    }
+
+    // As for window.close(): the other Pages of its group still see its
+    // Window (w.closed), so it's parked, not destroyed.
+    if (live.group.isShared()) {
+        if (std.mem.findScalar(*Page, self._closing_pages.items, live)) |i| {
+            _ = self._closing_pages.swapRemove(i);
+        }
+        live.frame.close();
+        self.removeClosedPage(live);
+        return;
     }
 
     // If a navigation is in flight, drop the pending Page first. Its
@@ -592,8 +639,8 @@ pub fn closePage(self: *Session, frame_id: u32) void {
     self.tearDownPage(live, true);
 }
 
-// Creates the session history of `frame`, a new top-level browsing context:
-// a page's root frame or a popup.
+// Creates the session history of `frame`, a new browsing context: a page's
+// root frame, a popup or an iframe.
 // https://html.spec.whatwg.org/multipage/document-sequences.html --
 // Creating a new browsing context always produces an initial about:blank
 // Document with its own session history entry, even before any real
@@ -610,7 +657,7 @@ pub fn createNavigation(self: *Session, frame: *Frame) !void {
     navigation._initial_entry = true;
 }
 
-// Drops the session history of the top-level browsing context `frame_id`.
+// Drops the session history of the browsing context `frame_id`.
 // The Navigation's memory lives in the session arena.
 pub fn removeNavigation(self: *Session, frame_id: u32) void {
     _ = self.navigations.remove(frame_id);
@@ -629,14 +676,12 @@ fn getOrCreateNavigation(self: *Session, frame_id: u32) !*Navigation {
     return gop.value_ptr.*;
 }
 
-// The session history of `frame`'s top-level browsing context: its page's
-// root frame or a popup, both without a parent. Child frames share theirs.
+// The session history of `frame`'s own browsing context, kept when the frame
+// navigates.
+// TODO: window.history is joint in Chrome: its length and traversals cover the
+// entries of every frame of the page. Ours only covers the frame's own.
 pub fn navigationFor(self: *const Session, frame: *const Frame) *Navigation {
-    var top = frame;
-    while (top.parent) |parent| {
-        top = parent;
-    }
-    return self.navigations.get(top._frame_id) orelse {
+    return self.navigations.get(frame._frame_id) orelse {
         lp.assert(false, "Session.navigationFor no navigation", .{ .frame_id = frame._frame_id });
     };
 }
@@ -655,13 +700,13 @@ pub fn closeAllPages(self: *Session) void {
     self.processDestroyQueues();
 }
 
-pub fn getArena(self: *Session, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self.arena_pool.acquire(size_or_bucket, debug);
+pub fn getArena(self: *Session, debug: []const u8) !*lp.Arena {
+    return self.arena_factory.acquire(debug);
 }
 
 // For an arena owned by a JS-exposed object, freed by its finalizer.
-pub fn getPinnedArena(self: *Session, size_or_bucket: anytype, debug: []const u8) !*lp.Arena {
-    return self.arena_pool.acquirePinned(&self.browser.arena_account, size_or_bucket, debug);
+pub fn getPinnedArena(self: *Session, debug: []const u8) !*lp.Arena {
+    return self.arena_factory.acquirePinned(&self.browser.arena_account, debug);
 }
 
 pub fn stopLoading(self: *Session, frame_id: u32) void {
@@ -870,6 +915,41 @@ pub fn executionsForOrigin(self: *Session, arena: std.mem.Allocator, origin: []c
         try page.appendExecutionsForOrigin(arena, origin, &list);
     }
     return list.items;
+}
+
+// Emulated offline (CDP's Network.emulateNetworkConditions): requests fail as
+// with no network, navigator.onLine is false, and every window hears the
+// change before this returns. The handlers run page JS, which can add or
+// remove pages and frames, so the windows are collected first. A closed page
+// or a removed frame is only freed later, so the list stays valid.
+pub fn setOffline(self: *Session, offline: bool) !void {
+    const client = self.http_client;
+    if (client.offline == offline) {
+        return;
+    }
+    client.offline = offline;
+
+    const arena = try self.getArena("Session.setOffline");
+    defer arena.release();
+
+    var frames: std.ArrayList(*Frame) = .empty;
+    for (self.pages.items) |page| {
+        if (page.replaces != null) {
+            // pending, its replaced page is the live one
+            continue;
+        }
+        try appendFrameTree(arena.allocator(), &page.frame, &frames);
+    }
+    for (frames.items) |frame| {
+        try Window.fireOnlineChange(frame, offline);
+    }
+}
+
+fn appendFrameTree(arena: std.mem.Allocator, frame: *Frame, list: *std.ArrayList(*Frame)) !void {
+    try list.append(arena, frame);
+    for (frame.child_frames.items) |child| {
+        try appendFrameTree(arena, child, list);
+    }
 }
 
 pub fn scheduleNavigation(_: *Session, frame: *Frame) !void {
@@ -1097,7 +1177,7 @@ fn navigateRootInPlace(self: *Session, page: *Page, url_: [:0]const u8, opts_: F
 
     // The caller's url and opts can live in the frame's call_arena (CDP's
     // Page.navigate, BiDi's navigate), which frame.deinit releases.
-    const arena = try self.getArena(.small, "navigateRootInPlace");
+    const arena = try self.getArena("navigateRootInPlace");
     defer arena.release();
     const url, const opts = try dupeNavigation(arena.allocator(), url_, opts_);
 
@@ -1509,7 +1589,7 @@ test "Session: console capture runs no page JS" {
     defer {
         session.notification.unregister(.console_message, session);
         session._console_capture = false;
-        session._console_messages.clearRetainingCapacity();
+        _ = session.drainConsoleMessages();
     }
 
     const frame = try testing.createFrame();
@@ -1524,7 +1604,7 @@ test "Session: console capture runs no page JS" {
         \\console.log('head', probe, 10n, Symbol('s'));
     , null);
 
-    try testing.expectEqualSlices(u8, "[log] head [object Object] 10n Symbol(s)\n", session.drainConsoleMessages());
+    try testing.expectEqualSlices(u8, "--- about:blank ---\n[log] head [object Object] 10n Symbol(s)\n", session.drainConsoleMessages());
     const probed = try ls.local.exec("globalThis.probed", null);
     try testing.expectEqual(0, try probed.toF64());
 }
@@ -1652,6 +1732,73 @@ test "Session: releasing a borrowed client removes its browser binding" {
     try testing.expectEqual(null, client.session_source);
     try testing.expect(client.watchdogHeartbeat() == &client.heartbeat);
     _ = try client.tick(0);
+}
+
+test "Session: console capture groups messages by page URL" {
+    const js = @import("js/js.zig");
+
+    const session = testing.test_session;
+    try session.enableConsoleCapture();
+    defer {
+        session.notification.unregister(.console_message, session);
+        session._console_capture = false;
+        _ = session.drainConsoleMessages();
+    }
+
+    const handle_a = try session.createPage();
+    defer session.closeAllPages();
+    try session.initiateRootNavigation(handle_a.frame_id, "http://127.0.0.1:9582/src/browser/tests/hi.html", .{});
+    var r = session.runner(.{});
+    try r.waitForFrame(handle_a.frame_id, 2000, .{ .until = .done });
+
+    const frame_a = handle_a.frame().?;
+    const frame_b = (try session.createPage()).frame().?;
+
+    var ls_a: js.Local.Scope = undefined;
+    frame_a.js.localScope(&ls_a);
+    defer ls_a.deinit();
+    _ = try ls_a.local.exec("console.log('a1');", null);
+    _ = try ls_a.local.exec("console.log('a2');", null);
+
+    var ls_b: js.Local.Scope = undefined;
+    frame_b.js.localScope(&ls_b);
+    defer ls_b.deinit();
+    _ = try ls_b.local.exec("console.log('b1');", null);
+
+    _ = try ls_a.local.exec("console.log('a3');", null);
+
+    try testing.expectEqualSlices(
+        u8,
+        "--- http://127.0.0.1:9582/src/browser/tests/hi.html ---\n" ++
+            "[log] a1\n" ++
+            "[log] a2\n" ++
+            "--- about:blank ---\n" ++
+            "[log] b1\n" ++
+            "--- http://127.0.0.1:9582/src/browser/tests/hi.html ---\n" ++
+            "[log] a3\n",
+        session.drainConsoleMessages(),
+    );
+
+    // After draining, the next batch starts with its page header again.
+    _ = try ls_a.local.exec("console.log('after');", null);
+    try testing.expectEqualSlices(
+        u8,
+        "--- http://127.0.0.1:9582/src/browser/tests/hi.html ---\n[log] after\n",
+        session.drainConsoleMessages(),
+    );
+
+    // Long URLs (such as data: documents) are capped in the header without dropping the message.
+    const old_url = frame_b.url;
+    const long_body: [600]u8 = @splat('x');
+    const long_url = "data:text/html," ++ long_body;
+    frame_b.url = long_url;
+    defer frame_b.url = old_url;
+    _ = try ls_b.local.exec("console.log('from-long');", null);
+    try testing.expectEqualSlices(
+        u8,
+        "--- " ++ long_url[0..max_console_url_bytes] ++ " ---\n[log] from-long\n",
+        session.drainConsoleMessages(),
+    );
 }
 
 test "Session: a popup is a Page of its opener's group, a noopener one isn't" {

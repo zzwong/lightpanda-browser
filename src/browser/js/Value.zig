@@ -170,6 +170,30 @@ pub fn isSharedArrayBuffer(self: Value) bool {
     return v8.v8__Value__IsSharedArrayBuffer(self.handle);
 }
 
+/// Reads the buffer's internal slot: the `detached` property is an accessor
+/// that page code can redefine.
+pub fn isDetachedArrayBuffer(self: Value) bool {
+    // caller must ensure self.isArrayBuffer()
+    return v8.v8__ArrayBuffer__WasDetached(@ptrCast(self.handle));
+}
+
+/// False for the buffer of a WebAssembly.Memory.
+pub fn isDetachableArrayBuffer(self: Value) bool {
+    // caller must ensure self.isArrayBuffer()
+    return v8.v8__ArrayBuffer__IsDetachable(@ptrCast(self.handle));
+}
+
+/// Detaches the buffer itself: its `transfer` method is page code's to
+/// redefine.
+pub fn detachArrayBuffer(self: Value) !void {
+    // caller must ensure self.isDetachableArrayBuffer(): V8 aborts otherwise
+    var out: v8.MaybeBool = undefined;
+    v8.v8__ArrayBuffer__Detach(@ptrCast(self.handle), &out);
+    if (!out.has_value) {
+        return error.JsException;
+    }
+}
+
 /// Whether this converts to a WebIDL BufferSource: an ArrayBuffer, or a view
 /// onto one. Without [AllowShared], a SharedArrayBuffer, or a view onto one,
 /// doesn't.
@@ -182,6 +206,18 @@ pub fn isBufferSource(self: Value) bool {
     }
     const view: *const v8.ArrayBufferView = @ptrCast(self.handle);
     return !js.arrayBufferIsShared(v8.v8__ArrayBufferView__Buffer(view).?);
+}
+
+/// Whether this is an ArrayBuffer, or a view onto one, that has been detached.
+pub fn isDetachedBufferSource(self: Value) bool {
+    if (self.isArrayBuffer()) {
+        return self.isDetachedArrayBuffer();
+    }
+    if (!self.isArrayBufferView()) {
+        return false;
+    }
+    const view: *const v8.ArrayBufferView = @ptrCast(self.handle);
+    return v8.v8__ArrayBuffer__WasDetached(v8.v8__ArrayBufferView__Buffer(view).?);
 }
 
 pub fn taggedOpaque(self: Value) ?TaggedOpaque {
@@ -581,8 +617,9 @@ pub const StructuredWriter = struct {
         v8.v8__ValueSerializer__WriteUint64(self.serializer, value);
     }
 
-    pub fn writeBytes(self: *const StructuredWriter, bytes: []const u8) void {
-        v8.v8__ValueSerializer__WriteUint32(self.serializer, @intCast(bytes.len));
+    pub fn writeBytes(self: *const StructuredWriter, bytes: []const u8) !void {
+        const len = std.math.cast(u32, bytes.len) orelse return error.DataClone;
+        v8.v8__ValueSerializer__WriteUint32(self.serializer, len);
         if (bytes.len > 0) {
             v8.v8__ValueSerializer__WriteRawBytes(self.serializer, bytes.ptr, bytes.len);
         }

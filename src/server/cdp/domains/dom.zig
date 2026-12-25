@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const id = @import("../id.zig");
 const CDP = @import("../CDP.zig");
+const AXNode = @import("../AXNode.zig");
 const NodeRegistry = @import("../../../NodeRegistry.zig");
 
 const dump = @import("../../../browser/dump.zig");
@@ -160,7 +161,7 @@ fn performSearch(cmd: *CDP.Command) !void {
     const root = frame.window._document.asNode();
 
     if (isXPathQuery(params.query)) {
-        const arena = try frame.getArena(.medium, "DOM.performSearch");
+        const arena = try frame.getArena("DOM.performSearch");
         defer arena.release();
         const nodes = try xpath.searchAll(arena.allocator(), root, params.query, frame);
         return finishSearch(cmd, target, nodes);
@@ -349,7 +350,7 @@ fn resolveNode(cmd: *CDP.Command) !void {
     const root = target.mainFrame() orelse return error.FrameNotLoaded;
 
     const input_node_id = params.nodeId orelse params.backendNodeId orelse return error.InvalidParam;
-    const node = target.node_registry.lookup_by_id.get(input_node_id) orelse return error.UnknownNode;
+    const node = lookupNode(&target.node_registry, input_node_id) orelse return error.UnknownNode;
 
     // Chrome resolves into the named context, else into the main world of the
     // node's own document's frame. Drivers adopt a handle found in a child's
@@ -518,12 +519,20 @@ fn scrollIntoViewIfNeeded(cmd: *CDP.Command) !void {
     return cmd.sendResult(null, .{});
 }
 
+fn lookupNode(registry: *const NodeRegistry, node_id: NodeRegistry.Id) ?*NodeRegistry.Node {
+    if (registry.lookup_by_id.get(node_id)) |node| return node;
+    if (registry.listMarkerOwner(node_id)) |li| {
+        if (AXNode.hasListMarker(li.dom)) return li;
+    }
+    return null;
+}
+
 /// `session_id` belongs to the command; a remote object id only resolves on
 /// the inspector session that minted it.
 pub fn getNode(arena: Allocator, target: *CDP.Target, session_id: ?[]const u8, node_id: ?NodeRegistry.Id, backend_node_id: ?NodeRegistry.Id, object_id: ?[]const u8) !*NodeRegistry.Node {
     const input_node_id = node_id orelse backend_node_id;
     if (input_node_id) |input_node_id_| {
-        return target.node_registry.lookup_by_id.get(input_node_id_) orelse return error.NodeNotFound;
+        return lookupNode(&target.node_registry, input_node_id_) orelse return error.NodeNotFound;
     }
     if (object_id) |object_id_| {
         const frame = target.mainFrame() orelse return error.FrameNotLoaded;
@@ -1685,14 +1694,16 @@ test "cdp.dom: getBoxModel" {
         .method = "DOM.getBoxModel",
         .params = .{ .nodeId = 3 },
     });
-    // A block in normal flow is as wide as the body, and the first block
-    // starts at its parent's top. Its text makes it one line tall.
+    // A block in normal flow is as wide as the body, inside body's 8px
+    // margins. The first one's 16px top margin goes out of body and takes
+    // the place of body's own. Its text makes it one line tall. The four
+    // boxes coincide (see getBoxModel).
     try ctx.expectSentResult(.{ .model = BoxModel{
-        .content = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .padding = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .border = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .margin = Quad{ 0.0, 0.0, 1920.0, 0.0, 1920.0, 20.0, 0.0, 20.0 },
-        .width = 1920,
+        .content = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 36.0, 8.0, 36.0 },
+        .padding = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 36.0, 8.0, 36.0 },
+        .border = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 36.0, 8.0, 36.0 },
+        .margin = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 36.0, 8.0, 36.0 },
+        .width = 1904,
         .height = 20,
     } }, .{ .id = 5 });
 }
