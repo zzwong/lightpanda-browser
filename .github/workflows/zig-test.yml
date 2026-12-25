@@ -40,7 +40,7 @@ jobs:
   zig-fmt:
     name: zig fmt
 
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     if: github.event.pull_request.draft == false
@@ -61,7 +61,7 @@ jobs:
     name: zig test using v8 in debug mode
     needs: zig-fmt
 
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
 
     if: github.event.pull_request.draft == false
@@ -85,7 +85,7 @@ jobs:
     name: zig test
     needs: zig-fmt
 
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     if: github.event.pull_request.draft == false
@@ -118,7 +118,7 @@ jobs:
     name: html tests in chrome
     needs: zig-fmt
 
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     if: github.event.pull_request.draft == false
@@ -173,7 +173,7 @@ jobs:
       contents: read
       packages: read
 
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     if: github.event_name != 'pull_request'
