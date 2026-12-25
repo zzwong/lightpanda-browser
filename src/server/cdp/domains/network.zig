@@ -208,7 +208,7 @@ fn setCacheDisabled(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
     if (!bc.cdp.disable_set_cache_disabled) {
         client.disableCache(params.cacheDisabled);
     }
@@ -221,8 +221,7 @@ fn setBlockedURLs(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    try bc.cdp.browser.http_client.setBlockedUrlPatterns(params.urlPatterns);
-    bc.blocked_urls_changed = true;
+    try bc.session.http_client.setBlockedUrlPatterns(params.urlPatterns);
     return cmd.sendResult(null, .{});
 }
 
@@ -330,14 +329,14 @@ fn clearBrowserCache(cmd: *CDP.Command) !void {
     // include an empty `"params":{}` object on every command for ergonomics.
     // Chrome accepts that and clears the jar; reject only on truly malformed JSON.
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const network = bc.cdp.browser.http_client.network;
+    const network = bc.session.http_client.network;
     try network.cache.clear();
     return cmd.sendResult(null, .{});
 }
 
 fn canClearBrowserCache(cmd: *CDP.Command) !void {
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const network = bc.cdp.browser.http_client.network;
+    const network = bc.session.http_client.network;
     return cmd.sendResult(.{ .result = network.cache.active() != null }, .{});
 }
 
@@ -931,15 +930,16 @@ test "cdp.network: emulateNetworkConditions offline, a handler opens popups" {
 test "cdp.network: emulateNetworkConditions offline, a new browser context starts online" {
     var ctx = try testing.context();
     defer ctx.deinit();
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline.html" });
+    const first = try ctx.loadBrowserContext(.{ .id = "BID-OFF", .url = "cdp/offline.html" });
+    const peer = try ctx.cdp().createBrowserContext();
     try ctx.processMessage(.{ .id = 1, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
     try ctx.expectSentResult(null, .{ .id = 1 });
-    try testing.expectEqual(true, ctx.cdp().browser.http_client.offline);
+    try testing.expect(first.session.http_client.offline);
+    try testing.expect(!peer.session.http_client.offline);
 
-    // Disposes the context and creates another, as Playwright's newContext()
-    // after a context that stayed offline.
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-ON" });
-    try testing.expectEqual(false, ctx.cdp().browser.http_client.offline);
+    ctx.cdp().disposeContext(first);
+    const fresh = try ctx.cdp().createBrowserContext();
+    try testing.expect(!fresh.session.http_client.offline);
 }
 
 test "cdp.network emulateNetworkConditions and setBypassServiceWorker" {
@@ -953,14 +953,14 @@ test "cdp.network emulateNetworkConditions and setBypassServiceWorker" {
 
     try ctx.processMessage(.{ .id = 2, .method = "Network.emulateNetworkConditions", .params = .{ .offline = true, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
     try ctx.expectSentResult(null, .{ .id = 2 });
-    try testing.expectEqual(true, ctx.cdp().browser.http_client.offline);
+    try testing.expectEqual(true, ctx.cdp().defaultContext().?.session.http_client.offline);
 
     try ctx.processMessage(.{ .id = 3, .method = "Network.setBypassServiceWorker", .params = .{ .bypass = true } });
     try ctx.expectSentResult(null, .{ .id = 3 });
 
     try ctx.processMessage(.{ .id = 4, .method = "Network.emulateNetworkConditions", .params = .{ .offline = false, .latency = 0, .downloadThroughput = -1, .uploadThroughput = -1 } });
     try ctx.expectSentResult(null, .{ .id = 4 });
-    try testing.expectEqual(false, ctx.cdp().browser.http_client.offline);
+    try testing.expectEqual(false, ctx.cdp().defaultContext().?.session.http_client.offline);
 }
 
 test "cdp.network setExtraHTTPHeaders" {
@@ -982,7 +982,7 @@ test "cdp.network setExtraHTTPHeaders" {
         .params = .{ .headers = .{ .food = "bars" } },
     });
 
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
 }
 
@@ -1023,7 +1023,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
         .params = .{ .headers = .{ .@"User-Agent" = "Mozilla/5.0" } },
     });
 
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
 }
 
@@ -1039,7 +1039,7 @@ test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {
         .params = .{ .headers = .{ .@"User-Agent" = "CustomBot/2.0" } },
     });
 
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
 }
 
@@ -1060,7 +1060,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent smuggled via 
         .params = .{ .headers = .{ .@"User-Agent:Mozilla/5.0 (X" = "Y)" } },
     });
 
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().defaultContext().?;
     try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
 }
 
@@ -1379,10 +1379,10 @@ test "cdp.Network: canClearBrowserCache" {
 test "cdp.Network: setCacheDisabled" {
     var ctx = try testing.context();
     defer ctx.deinit();
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-CD1" });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-CD1" });
 
     var cache: Cache = undefined;
-    const client = &ctx.cdp().browser.http_client;
+    const client = bc.session.http_client;
     client.cache = &cache;
 
     try ctx.processMessage(.{
@@ -1397,10 +1397,10 @@ test "cdp.Network: setCacheDisabled" {
 test "cdp.Network: configured CDP ignores setCacheDisabled" {
     var ctx = try testing.context();
     defer ctx.deinit();
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-CD2" });
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-CD2" });
 
     var cache: Cache = undefined;
-    const client = &ctx.cdp().browser.http_client;
+    const client = bc.session.http_client;
     client.cache = &cache;
     defer client.cache = &testing.base.test_app.network.cache;
 
@@ -1424,15 +1424,15 @@ test "cdp.Network: a new browser context starts with the cache enabled" {
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-CD3" });
-    const client = &ctx.cdp().browser.http_client;
+    const client = ctx.cdp().defaultContext().?.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.setCacheDisabled", .params = .{ .cacheDisabled = true } });
     try ctx.expectSentResult(null, .{ .id = 1 });
     try testing.expect(client.cache == &Cache.noop);
 
     // Disposes the context and creates another
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-CD4" });
-    try testing.expect(client.cache == &client.network.cache);
+    const fresh = try ctx.loadBrowserContext(.{ .id = "BID-CD4" });
+    try testing.expect(fresh.session.http_client.cache == &fresh.session.http_client.network.cache);
 }
 
 test "cdp.Network: a new browser context restores the configured URL blocklist" {
@@ -1443,20 +1443,18 @@ test "cdp.Network: a new browser context restores the configured URL blocklist" 
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-BL1" });
-    const client = &ctx.cdp().browser.http_client;
+    const client = ctx.cdp().defaultContext().?.session.http_client;
     try testing.expectEqual(true, client.blocksUrl("https://config.test/a.js"));
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.blocked_urls_changed);
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.setBlockedURLs", .params = .{ .urlPatterns = &[_]HttpClient.BlockPattern{
         .{ .urlPattern = "*://cdp.test/*", .block = true },
     } } });
     try ctx.expectSentResult(null, .{ .id = 1 });
     try testing.expectEqual(true, client.blocksUrl("https://cdp.test/a.js"));
-    try testing.expectEqual(true, ctx.cdp().browser_context.?.blocked_urls_changed);
 
-    _ = try ctx.loadBrowserContext(.{ .id = "BID-BL2" });
-    try testing.expectEqual(false, client.blocksUrl("https://cdp.test/a.js"));
-    try testing.expectEqual(true, client.blocksUrl("https://config.test/a.js"));
+    const fresh = try ctx.loadBrowserContext(.{ .id = "BID-BL2" });
+    try testing.expectEqual(false, fresh.session.http_client.blocksUrl("https://cdp.test/a.js"));
+    try testing.expectEqual(true, fresh.session.http_client.blocksUrl("https://config.test/a.js"));
 }
 
 test "cdp.Network: setBlockedURLs blocks requests with inspector reason" {
@@ -1471,7 +1469,7 @@ test "cdp.Network: setBlockedURLs blocks requests with inspector reason" {
     });
     const page = try bc.session.createPage();
     const target = try testing.firstTarget(bc);
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
     defer client.setBlockedUrls(&.{}) catch unreachable;
 
     try ctx.processMessage(.{
@@ -1558,7 +1556,7 @@ test "cdp.Network: a bad port fails before connecting, redirect hop included" {
         .session_id = "SID-PORT",
     });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{
         .id = 1,
@@ -1610,7 +1608,7 @@ test "cdp.Network: loadingFinished reports the bytes received, not the decoded b
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-ED", .session_id = "SID-ED" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -1641,7 +1639,7 @@ test "cdp.Network: event times are fractional seconds, as in Chrome" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-TS", .session_id = "SID-TS" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -1685,7 +1683,7 @@ test "cdp.Network: url excludes the fragment, which goes in urlFragment" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-UF", .session_id = "SID-UF" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -1718,7 +1716,7 @@ test "cdp.Network: POST body exposed as postData" {
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-PD", .session_id = "SID-PD" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -1792,7 +1790,7 @@ const EchoDriver = struct {
     }
 
     fn runUrl(bc: *CDP.BrowserContext, frame_id: u32, url: [:0]const u8, body: []const u8, partial: ?u32) ![14]u8 {
-        const client = &bc.cdp.browser.http_client;
+        const client = bc.session.http_client;
         var request_id: [14]u8 = undefined;
         _ = std.mem.print(&request_id, "REQ-{d:0>10}", .{client.next_request_id +% 1}) catch unreachable;
 
@@ -2166,7 +2164,7 @@ test "cdp.Network: redirect hop precedes Fetch pause and carries redirectRespons
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-REDIRECT", .session_id = "SID-REDIRECT" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -2282,7 +2280,7 @@ test "cdp.Network: a fulfilled 3xx reports the redirect hop and pauses its targe
 
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-FULFILL", .session_id = "SID-FULFILL" });
     const page = try bc.session.createPage();
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
 
     try ctx.processMessage(.{ .id = 1, .method = "Network.enable" });
     try ctx.expectSentResult(null, .{ .id = 1 });
@@ -2386,8 +2384,7 @@ test "cdp.Network: worker requests emit network events" {
     defer ctx.deinit();
 
     const cdp = ctx.cdp();
-    _ = try cdp.createBrowserContext();
-    var bc = &cdp.browser_context.?;
+    const bc = try cdp.createBrowserContext();
     bc.id = "BID-NW";
     _ = try (try bc.createTarget()).attachPrimarySession("SID-NW", &bc.cdp.link);
     (try testing.firstTarget(bc)).target_id = "TID-NW-0000000".*;

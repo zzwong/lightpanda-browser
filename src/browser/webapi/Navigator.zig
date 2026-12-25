@@ -64,11 +64,11 @@ _beacon_bytes: ?*usize = null,
 pub const init: Navigator = .{};
 
 pub fn getUserAgent(_: *const Navigator, exec: *const Execution) []const u8 {
-    return exec.session.browser.http_client.getUserAgent();
+    return exec.session.http_client.getUserAgent();
 }
 
 pub fn getLanguages(_: *const Navigator, exec: *const Execution) []const []const u8 {
-    return exec.session.browser.http_client.getLanguages();
+    return exec.session.http_client.getLanguages();
 }
 
 fn getDoNotTrack(_: *const Navigator) ?[]const u8 {
@@ -98,7 +98,7 @@ pub fn getLanguage(self: *const Navigator, exec: *const Execution) []const u8 {
 
 /// False while offline is emulated (Network.emulateNetworkConditions)
 pub fn getOnLine(_: *const Navigator, exec: *const Execution) bool {
-    return exec.session.browser.http_client.offline == false;
+    return exec.session.http_client.offline == false;
 }
 
 fn getCookieEnabled(_: *const Navigator) bool {
