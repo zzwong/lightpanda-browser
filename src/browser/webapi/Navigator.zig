@@ -152,7 +152,16 @@ pub fn getGlobalPrivacyControl(_: *const Navigator) bool {
     return false;
 }
 
-pub fn getPlatform(_: *const Navigator) []const u8 {
+fn getPlatform(self: *const Navigator) []const u8 {
+    const window: *const Window = @alignCast(@fieldParentPtr("_navigator", self));
+    if (window._frame.page()) |page| {
+        const platform = page.platform_override.items;
+        if (platform.len != 0) return platform;
+    }
+    return defaultPlatform();
+}
+
+pub fn defaultPlatform() []const u8 {
     return switch (builtin.target.os.tag) {
         .macos => "MacIntel",
         .windows => "Win32",

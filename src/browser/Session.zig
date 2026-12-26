@@ -1239,7 +1239,7 @@ fn replaceRootImmediate(self: *Session, frame_id: u32, url: [:0]const u8, opts: 
     }
     const new_frame = try self.installNewActivePage(frame_id, null, index);
     if (old) |o| {
-        try new_frame.page.inheritPopups(o);
+        try new_frame.page.inheritPageState(o);
     }
 
     new_frame.navigate(url, opts) catch |err| {
@@ -1347,7 +1347,7 @@ pub fn commitPendingPage(self: *Session, replacement: *Page) !void {
     }
 
     // Before anything is torn down: a failure leaves the pending page as is.
-    try replacement.inheritPopups(old);
+    try replacement.inheritPageState(old);
 
     // Step 1: clear the OLD page's CDP / V8 inspector state while it is still
     // walkable (node_registry, inspector context group, isolated worlds). OLD
