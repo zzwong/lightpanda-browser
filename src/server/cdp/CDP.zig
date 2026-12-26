@@ -1051,6 +1051,7 @@ pub const BrowserContext = struct {
     }
 
     fn destroySession(self: *BrowserContext, attached: *AttachedSession) void {
+        if (attached.target.mainPage()) |page| page.platform_override.clearRetainingCapacity();
         if (self.download_session_id) |download_session_id| {
             if (std.mem.eql(u8, download_session_id, attached.id)) {
                 // Like Chrome, the download behavior goes away with the

@@ -80,6 +80,9 @@ queued_queued_navigation: std.ArrayList(*Frame) = .empty,
 // The root Frame of this Page. Non-optional — a Page always has a root frame.
 frame: Frame,
 
+// Emulation.setUserAgentOverride applies to this page and its child frames.
+platform_override: std.ArrayList(u8) = .empty,
+
 input_modifiers: if (lp.build_config.wpt_extensions) @import("frame/user_input.zig").Modifiers else struct {} = .{},
 
 // The element the synthetic pointer is currently over
@@ -202,9 +205,10 @@ pub fn init(self: *Page, session: *Session, frame_id: u32, group_: ?*PageGroup) 
     try Frame.init(&self.frame, frame_id, self, .{});
 }
 
-// A root navigation's replacement keeps listing the popups `old` opened
-pub fn inheritPopups(self: *Page, old: *const Page) !void {
+// A root navigation replaces the document but keeps the same tab.
+pub fn inheritPageState(self: *Page, old: *const Page) !void {
     try self.popups.appendSlice(self.arena, old.popups.items);
+    try self.platform_override.appendSlice(self.arena, old.platform_override.items);
 }
 
 pub fn logScope(self: *Page) log.PageScope {

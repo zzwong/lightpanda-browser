@@ -148,10 +148,6 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
         platform: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    if (params.platform) |v| {
-        log.debug(.not_implemented, "Emulation.setUserAgentOverride", .{ .param = "platform", .value = v });
-    }
-
     const ua = params.userAgent;
     const reserved = if (Config.validateUserAgent(ua)) false else |err| switch (err) {
         error.NonPrintable => return cmd.sendError(-32602, "User agent contains non-printable characters", .{}),
@@ -168,6 +164,15 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
             return cmd.sendError(-32602, "Accept-Language contains CR, LF or NUL", .{});
         }
         try http_client.setAcceptLanguageOverride(accept_language);
+    }
+
+    // The command can arrive before any page exists. An omitted or empty
+    // platform restores the native value on the addressed page.
+    if (cmd.target() catch null) |target| {
+        if (target.mainPage()) |page| {
+            const platform = &page.platform_override;
+            try platform.replaceRange(page.arena, 0, platform.items.len, params.platform orelse "");
+        }
     }
 
     // An empty user agent means "keep the browser's own", as in Chrome:
@@ -578,8 +583,6 @@ test "cdp.Emulation: setUserAgentOverride rejects non-printable characters" {
 }
 
 test "cdp.Emulation: setUserAgentOverride with optional params" {
-    testing.silenceLog(&.{.not_implemented});
-
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-UA5" });
@@ -595,6 +598,33 @@ test "cdp.Emulation: setUserAgentOverride with optional params" {
     });
 
     try ctx.expectSentResult(null, .{ .id = 5 });
+}
+
+test "cdp.Emulation: navigator.platform follows the page across navigations" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .session_id = "SID-A", .url = "hi.html" });
+    const a = try testing.firstTarget(bc);
+    const b = try bc.createTarget();
+    _ = try b.attachPrimarySession("SID-B", &bc.cdp.link);
+    const page = try bc.session.createPage();
+
+    try ctx.processMessage(.{ .id = 1, .method = "Emulation.setUserAgentOverride", .sessionId = "SID-A", .params = .{ .userAgent = "", .platform = "TestA" } });
+    try expectJs(a.mainFrame().?, "navigator.platform === 'TestA'");
+    try expectJs(b.mainFrame().?, "navigator.platform !== 'TestA'");
+
+    try ctx.processMessage(.{ .id = 2, .method = "Network.setUserAgentOverride", .sessionId = "SID-B", .params = .{ .userAgent = "Test/1", .platform = "TestB" } });
+    try page.navigate("http://127.0.0.1:9582/src/browser/tests/hi.html", .{});
+    var runner = bc.session.runner(.{});
+    try runner.waitForFrame(page.frame_id, 2000, .{ .until = .done });
+    try expectJs(b.mainFrame().?, "navigator.platform === 'TestB'");
+    try expectJs(a.mainFrame().?, "navigator.platform === 'TestA'");
+
+    try ctx.processMessage(.{ .id = 3, .method = "Emulation.setUserAgentOverride", .sessionId = "SID-A", .params = .{ .userAgent = "Test/2" } });
+    try expectJs(a.mainFrame().?, "navigator.platform !== 'TestA'");
+    try expectJs(b.mainFrame().?, "navigator.platform === 'TestB'");
+    try testing.expect(bc.detachSession("SID-B"));
+    try expectJs(b.mainFrame().?, "navigator.platform !== 'TestB'");
 }
 
 test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.languages" {
